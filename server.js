@@ -2609,6 +2609,7 @@ matchReward: { type: String, enum: ['Rewarded', 'NotRewarded'], default: 'NotRew
   homepagePromotionUpdatedAt: Date,
   homepagePromotionUpdatedBy: String,
   matchTokens: Number,
+  optionalPrizeEntryFee: { type: Number, min: 0 },
   pot: Number,
   // See shadowSchema: declared prize + minimum entrants is what removes house risk.
   minimumEntrants: { type: Number, min: 0, default: 0 },
@@ -4127,7 +4128,10 @@ app.post(
         existingMatch.matchTime = matchTime;
         existingMatch.timeTba = !matchTime;
       }
-      assignIfProvided(existingMatch, 'matchTokens', matchTokens);
+      const feeEdit = matchTokens === undefined ? null : getFightEntryFeeEdit(existingMatch, matchTokens);
+      if (feeEdit?.error) return res.status(feeEdit.status).json({ error: feeEdit.error });
+      if (feeEdit?.condition) existingMatch.$where = feeEdit.condition;
+      if (feeEdit) existingMatch.set(feeEdit.patch);
       assignIfProvided(existingMatch, 'pot', pot);
       assignIfProvided(existingMatch, 'matchType', matchType);
       assignIfProvided(existingMatch, 'profit', profit);
@@ -4172,6 +4176,7 @@ app.post(
 
       // Save the updated match to the database
       const updatedMatch = await existingMatch.save();
+      if (feeEdit?.opened) schedulePrizePoolOpeningNotice(updatedMatch);
 
   const notification = new Notification({
       title: `Fight Updated: ${updatedMatch.matchName}`,
@@ -4188,6 +4193,9 @@ app.post(
         matchId: updatedMatch._id,
       });
     } catch (error) {
+      if (error?.name === 'DocumentNotFoundError') {
+        return res.status(409).json({ error: 'Entry settings changed while you were editing. Refresh and try again.' });
+      }
       console.error('Error updating match:', error);
       res
         .status(500)
@@ -11338,6 +11346,7 @@ const scoreSchema = new mongoose.Schema({
     elPrediction1: Number,  // For MMA only (EL)
     elPrediction2: Number   // For MMA only (EL)
   }],
+  prizePoolEnteredAt: Date,
   // Refund bookkeeping. A refunded entry is voided but kept for history.
   refunded: { type: Boolean, default: false, index: true },
   refundedAt: Date,
@@ -18227,10 +18236,76 @@ app.post('/api/admin/fights/:fightId/entry-lock', verifyAdminToken, async (req, 
 // Shared by BOTH the new endpoint and the legacy POST /api/scores, so there is
 // exactly one code path that can create a paid entry. Declared as a hoisted
 // `function` so the older route above can call it.
-async function createFightEntry({ userId, fightId, predictions, idempotencyKey, referralAffiliateId }) {
+function getFightEntryFeeEdit(fight, input) {
+  const amount = Number(input);
+  if (!Number.isSafeInteger(amount) || amount < 0) {
+    return { status: 400, error: 'Enter a valid entry amount, or leave it blank for free.' };
+  }
+  if (fight.optionalPrizeEntryFee == null && Number(fight.matchTokens) > 0) {
+    return { patch: { matchTokens: amount } };
+  }
+  const previous = Number(fight.optionalPrizeEntryFee) || 0;
+  if (previous === amount) return { patch: {} };
+  if (fight.prizesSettledAt || fight.voidedAt || Number(fight.collectedFees) > 0) {
+    return { status: 409, error: 'The prize-pool entry amount is fixed after a paid entry or settlement.' };
+  }
+  return {
+    patch: { optionalPrizeEntryFee: amount },
+    condition: {
+      optionalPrizeEntryFee: fight.optionalPrizeEntryFee ?? null,
+      collectedFees: { $in: [null, 0] },
+      prizesSettledAt: null,
+      voidedAt: null,
+    },
+    opened: previous === 0 && amount > 0,
+  };
+}
+
+function schedulePrizePoolOpeningNotice(fight) {
+  if (!isPrizePoolEntryOpen(fight)) return;
+  waitUntil(notifyPrizePoolOpening(fight).catch((error) => {
+    console.error('Prize-pool opening notification failed:', error);
+  }));
+}
+
+function isPrizePoolEntryOpen(fight) {
+  return Boolean(fight && fight.optionalPrizeEntryFee > 0 && !fight.prizesSettledAt
+    && !fight.voidedAt && isFightOpenForEntry(fight));
+}
+
+async function notifyPrizePoolOpening(fight) {
+  const fightId = String(fight._id);
+  const playerIds = await Score.distinct('playerId', { matchId: fightId, refunded: { $ne: true } });
+  const title = escapeHtml(fight.matchName || `${fight.matchFighterA} vs ${fight.matchFighterB}`);
+  for await (const player of User.find({
+    _id: { $in: playerIds.filter((id) => mongoose.isValidObjectId(id)) },
+    isSubscribed: { $ne: false },
+    isNotificationsEnabled: { $ne: false },
+  })
+    .select('email').lean().cursor()) {
+    if (!player.email) continue;
+    try {
+      await sendMoneyNotice({
+        to: player.email,
+        subject: 'Optional prize-pool entry is open',
+        heading: 'YOUR SCORECARD IS SAVED',
+        lines: [
+          `Prize-pool entry for <strong>${title}</strong> is open for ${fight.optionalPrizeEntryFee.toLocaleString()} FM COINS.`,
+          'You can stay in free play or enter the prize pool with the scorecard you already submitted.',
+          `<a href="${APP_ORIGIN}/fight/${fightId}">View your fight</a>`,
+        ],
+      });
+    } catch (error) {
+      console.error('Could not send prize-pool opening notice:', error);
+    }
+  }
+}
+
+async function createFightEntry({ userId, fightId, predictions, idempotencyKey, referralAffiliateId, prizePoolFee }) {
   if (!userId) throw fightEntryError(401, 'Authentication is required to enter a fight.', 'UNAUTHENTICATED');
   if (!fightId) throw fightEntryError(400, 'A fight id is required.', 'INVALID_FIGHT_ID');
-  if (!Array.isArray(predictions) || !predictions.length) {
+  const upgrading = prizePoolFee !== undefined;
+  if (!upgrading && (!Array.isArray(predictions) || !predictions.length)) {
     throw fightEntryError(422, 'A predictions array is required.', 'INVALID_PREDICTION');
   }
 
@@ -18240,7 +18315,7 @@ async function createFightEntry({ userId, fightId, predictions, idempotencyKey, 
   // Refunded entries are voided, so they must NOT count as "already entered" —
   // otherwise a refunded player re-entering would be treated as a free edit.
   const alreadyEntered = await Score.findOne({ playerId: userId, matchId: fightId, refunded: { $ne: true } }).lean();
-  if (alreadyEntered) {
+  if (alreadyEntered && (!upgrading || alreadyEntered.prizePoolEnteredAt)) {
     const existingUser = await User.findById(userId).select('tokens').lean();
     return {
       entry: alreadyEntered,
@@ -18265,12 +18340,22 @@ async function createFightEntry({ userId, fightId, predictions, idempotencyKey, 
 
     // Re-check inside the transaction to close the double-submit race.
     const duplicate = await withFightSession(Score.findOne({ playerId: userId, matchId: fightId, refunded: { $ne: true } }), session).lean();
-    if (duplicate) {
+    if (duplicate && (!upgrading || duplicate.prizePoolEnteredAt)) {
       return { entry: duplicate, idempotent: true, entryFeeCharged: 0, sourceType, fight };
+    }
+    if (upgrading) {
+      if (!session) throw fightEntryError(503, 'Prize-pool entry requires transactional storage.', 'TRANSACTION_REQUIRED');
+      if (!duplicate) throw fightEntryError(409, 'Submit your free scorecard first.', 'SCORECARD_REQUIRED');
+      if (sourceType !== 'match' || !isPrizePoolEntryOpen(fight)) {
+        throw fightEntryError(409, 'Prize-pool entry is closed.', 'PRIZE_POOL_CLOSED');
+      }
+      if (prizePoolFee !== fight.optionalPrizeEntryFee) {
+        throw fightEntryError(409, 'The entry amount changed. Refresh the fight before paying.', 'PRIZE_POOL_FEE_CHANGED');
+      }
     }
 
     // AUTHORITATIVE FEE. Deliberately ignores anything the client sent.
-    const entryFee = Math.max(0, Math.round(Number(fight.matchTokens) || 0));
+    const entryFee = upgrading ? fight.optionalPrizeEntryFee : Math.max(0, Math.round(Number(fight.matchTokens) || 0));
     let creditedAffiliateId = null;
     if (entryFee > 0 && !fight.affiliateId && !(fight.AffiliateIds || []).length) {
       const entrant = await withFightSession(User.findById(userId).select('email referredAffiliateId'), session).lean();
@@ -18346,19 +18431,20 @@ async function createFightEntry({ userId, fightId, predictions, idempotencyKey, 
       balanceAfter = balanceBefore;
     }
 
-    const scoreDocs = await Score.create([{
-      playerId: userId,
-      matchId: fightId,
-      predictions,
-    }], session ? { session } : undefined);
-    const entry = scoreDocs[0];
+    let entry;
+    if (upgrading) {
+      entry = await Score.findByIdAndUpdate(duplicate._id, { $set: { prizePoolEnteredAt: new Date() } },
+        { new: true, session });
+    } else {
+      [entry] = await Score.create([{ playerId: userId, matchId: fightId, predictions }], session ? { session } : undefined);
+    }
 
     if (!Array.isArray(fight.userPredictions)) fight.userPredictions = [];
     const existingMarker = fight.userPredictions.find((item) => String(item?.userId) === String(userId));
     if (existingMarker) existingMarker.predictionStatus = 'submitted';
     else fight.userPredictions.push({ userId, predictionStatus: 'submitted' });
 
-    fight.pot = Math.max(0, Number(fight.pot) || 0) + entryFee;
+    if (!upgrading) fight.pot = Math.max(0, Number(fight.pot) || 0) + entryFee;
 
     // Shadow Fight profit zone: the promoter stakes a pot up front and only
     // starts earning once entries have covered it. Flip the flag the first time
@@ -18382,7 +18468,7 @@ async function createFightEntry({ userId, fightId, predictions, idempotencyKey, 
         const fee = Number(result.entryFeeCharged || 0);
         sendMoneyNotice({
           to: entrant.email,
-          subject: 'Your predictions are locked in',
+          subject: upgrading ? 'Prize-pool entry confirmed' : 'Your predictions are locked in',
           heading: 'YOU ARE IN',
           lines: [
             `Your card for <strong>${(result.fight.matchFighterA || 'Fighter A')} vs ${(result.fight.matchFighterB || 'Fighter B')}</strong> has been submitted.`,
@@ -18444,6 +18530,48 @@ app.post('/api/fights/:fightId/entries', verifyToken, requireScope(TOKEN_SCOPES.
   }
 });
 
+app.get('/api/fights/:fightId/prize-pool-entry', verifyToken, requireScope(TOKEN_SCOPES.PLAYER), async (req, res) => {
+  const fightId = req.params.fightId;
+  res.setHeader('Cache-Control', 'private, no-store');
+  if (!mongoose.isValidObjectId(fightId)) return res.sendStatus(404);
+  try {
+    const fight = await Match.findById(fightId).lean();
+    if (!fight || fight.optionalPrizeEntryFee == null) return res.json({ open: false });
+    const playerId = String(req.user.id || req.user._id);
+    const entry = await Score.findOne({ matchId: fightId, playerId, refunded: { $ne: true } })
+      .select('prizePoolEnteredAt').lean();
+    return res.json({
+      open: Boolean(entry && isPrizePoolEntryOpen(fight)),
+      entered: Boolean(entry?.prizePoolEnteredAt),
+      fee: fight.optionalPrizeEntryFee,
+    });
+  } catch (error) {
+    console.error('Prize-pool entry lookup failed:', error);
+    return res.status(500).json({ message: 'Could not check prize-pool entry.' });
+  }
+});
+
+app.post('/api/fights/:fightId/prize-pool-entry', verifyToken, requireScope(TOKEN_SCOPES.PLAYER), async (req, res) => {
+  const fightId = req.params.fightId;
+  const playerId = String(req.user.id || req.user._id);
+  const fee = req.body?.fee;
+  if (!mongoose.isValidObjectId(fightId) || !Number.isSafeInteger(fee) || fee <= 0) {
+    return res.status(400).json({ message: 'A valid prize-pool entry amount is required.' });
+  }
+  try {
+    await createFightEntry({
+      userId: playerId, fightId, prizePoolFee: fee,
+      idempotencyKey: `prize-pool:${fightId}:${playerId}`,
+      referralAffiliateId: req.body?.referralAffiliateId,
+    });
+    return res.json({ entered: true });
+  } catch (error) {
+    const status = error?.status || 500;
+    if (status >= 500) console.error('Prize-pool entry failed:', error);
+    return res.status(status).json({ code: error?.code, message: error?.status ? error.message : 'Could not enter the prize pool.' });
+  }
+});
+
 // --------------------------------------------------------------------------
 // REFUNDS — used when a fight is cancelled, or to settle a single dispute.
 //
@@ -18452,7 +18580,7 @@ app.post('/api/fights/:fightId/entries', verifyToken, requireScope(TOKEN_SCOPES.
 // each player was actually charged. Refunding the current fee would give some
 // players too much and others too little.
 // --------------------------------------------------------------------------
-async function refundFightEntries({ fightId, userId = null, reason = 'Fight cancelled', adminId = null }) {
+async function refundFightEntries({ fightId, userId = null, reason = 'Fight cancelled', adminId = null, prizePoolOnly = false }) {
   if (!fightId) throw fightEntryError(400, 'A fight id is required.', 'INVALID_FIGHT_ID');
 
   return runFightEntryTransaction(async (session) => {
@@ -18466,6 +18594,7 @@ async function refundFightEntries({ fightId, userId = null, reason = 'Fight canc
 
     const scoreFilter = { matchId: String(fightId), refunded: { $ne: true } };
     if (userId) scoreFilter.playerId = String(userId);
+    if (prizePoolOnly) scoreFilter.prizePoolEnteredAt = { $ne: null };
 
     const entries = await withFightSession(Score.find(scoreFilter), session);
     if (!entries.length) {
@@ -18527,6 +18656,11 @@ async function refundFightEntries({ fightId, userId = null, reason = 'Fight canc
         }
       }
 
+      if (prizePoolOnly) {
+        entry.prizePoolEnteredAt = undefined;
+        await entry.save(session ? { session } : undefined);
+        continue;
+      }
       entry.refunded = true;
       entry.refundedAt = new Date();
       entry.refundReason = reason;
@@ -18540,7 +18674,11 @@ async function refundFightEntries({ fightId, userId = null, reason = 'Fight canc
     }
 
     // Take the refunded money back out of the pot.
-    fight.pot = Math.max(0, (Math.max(0, Number(fight.pot) || 0)) - totalRefunded);
+    if (fight.optionalPrizeEntryFee != null) {
+      fight.collectedFees = Math.max(0, (Number(fight.collectedFees) || 0) - totalRefunded);
+    } else {
+      fight.pot = Math.max(0, (Math.max(0, Number(fight.pot) || 0)) - totalRefunded);
+    }
     await fight.save(session ? { session } : undefined);
 
     // Queued for after commit — a mail failure must never roll back a refund.
@@ -22457,7 +22595,8 @@ app.get('/api/matches/:matchId/leaderboard', async (req, res) => {
     const twoStats = category === 'boxing' ? fight?.BoxingMatch?.fighterTwoStats : fight?.MMAMatch?.fighterTwoStats;
     const scoreable = Array.isArray(oneStats) && Array.isArray(twoStats);
 
-    const active = rows.filter((r) => String(r.entryStatus || '').toLowerCase() !== 'refunded');
+    const active = rows.filter((r) => String(r.entryStatus || '').toLowerCase() !== 'refunded'
+      && (fight.optionalPrizeEntryFee == null || !r.refunded));
     const ids = active.map((r) => r.playerId).filter(Boolean);
     const users = await User.find({ _id: { $in: ids } })
       .select('_id firstName lastName playerName profileUrl').lean();
@@ -22478,11 +22617,16 @@ app.get('/api/matches/:matchId/leaderboard', async (req, res) => {
     }).sort((a, b) => b.totalPoints - a.totalPoints)
       .map((row, index) => ({ ...row, rank: index + 1 }));
 
+    const paidIds = new Set(active.filter((row) => row.prizePoolEnteredAt).map((row) => String(row.playerId)));
+    const prizePoolLeaderboard = entries.filter((row) => paidIds.has(String(row.userId)))
+      .map((row, index) => ({ ...row, rank: index + 1 }));
+
     return res.status(200).json({
       matchId,
       scored: scoreable,
       entrants: entries.length,
       leaderboard: entries,
+      ...(fight.optionalPrizeEntryFee != null ? { prizePoolLeaderboard } : {}),
     });
   } catch (error) {
     console.error('Leaderboard build failed:', error);
@@ -22638,9 +22782,14 @@ app.post('/api/admin/fights/:fightId/settle', verifyAdminToken, async (req, res)
 
     // A free contest has no pot and nothing to pay out, but it still needs
     // settling so badges, titles and sponsor prizes are handed out.
-    const isFreeContest = Math.max(0, Number(fight.matchTokens) || 0) === 0;
+    const optionalPrizePool = fight.optionalPrizeEntryFee > 0;
+    if (optionalPrizePool && isPrizePoolEntryOpen(fight)) {
+      return res.status(409).json({ message: 'Close fight entry before settling the prize pool.' });
+    }
+    const isFreeContest = !optionalPrizePool && Math.max(0, Number(fight.matchTokens) || 0) === 0;
     const rows = (await Score.find({ matchId: fightId }).lean())
-      .filter((r) => String(r.entryStatus || '').toLowerCase() !== 'refunded');
+      .filter((r) => String(r.entryStatus || '').toLowerCase() !== 'refunded'
+        && (!optionalPrizePool || (r.prizePoolEnteredAt && !r.refunded)));
     if (!rows.length) {
       return res.status(409).json({ message: 'No entries to settle.', code: 'NO_ENTRIES' });
     }
@@ -22655,7 +22804,7 @@ app.post('/api/admin/fights/:fightId/settle', verifyAdminToken, async (req, res)
     // campaign screen computes pot ÷ buy-in), so when nobody sets an explicit
     // minimum we use that figure rather than leaving old fights unprotected.
     const declaredPot = Math.max(0, Math.round(Number(fight.pot) || 0));
-    const entryFee = Math.max(0, Math.round(Number(fight.matchTokens) || 0));
+    const entryFee = optionalPrizePool ? fight.optionalPrizeEntryFee : Math.max(0, Math.round(Number(fight.matchTokens) || 0));
     const committedFunding = Math.min(declaredPot,
       Math.max(0, Math.round(Number(fight.promoterStake) || 0))
       + Math.max(0, Math.round(Number(fight.platformContribution) || 0)));
@@ -22668,6 +22817,7 @@ app.post('/api/admin/fights/:fightId/settle', verifyAdminToken, async (req, res)
       const refund = await refundFightEntries({
         fightId,
         reason: `Contest voided: ${rows.length} of ${minimumEntrants} required entries.`,
+        prizePoolOnly: optionalPrizePool,
         adminId: req.admin?.id || null,
       });
       await (isShadow ? Shadow : Match).updateOne({ _id: fightId }, {
@@ -23815,23 +23965,31 @@ app.post('/api/admin/fights/:fightId/prize-guard', verifyAdminToken, async (req,
     }
 
     const [previousMatch, previousShadow] = await Promise.all([
-      Match.findById(fightId).select('notify').lean(),
+      Match.findById(fightId).select('notify matchTokens optionalPrizeEntryFee collectedFees prizesSettledAt voidedAt').lean(),
       Shadow.findById(fightId).select('notify').lean(),
     ]);
-    const [matchResult, shadowResult] = await Promise.all([
-      Match.findOneAndUpdate({ _id: fightId }, { $set: update }, { new: true })
-        .select('matchName matchFighterA matchFighterB pot matchTokens promoterStake platformContribution projectedEntrants minimumEntrants autoRefundIfShort maxRounds matchDate matchTime matchStatus notify addToShadow homepagePromoted featuredThisWeek featuredFight').lean(),
-      Shadow.findOneAndUpdate({ _id: fightId }, { $set: update }, { new: true })
-        .select('matchName matchFighterA matchFighterB pot matchTokens promoterStake platformContribution projectedEntrants minimumEntrants autoRefundIfShort maxRounds matchDate matchTime matchStatus notify addToShadow homepagePromoted featuredThisWeek featuredFight').lean(),
-    ]);
-    const fight = matchResult || shadowResult;
-    if (!fight) return res.status(404).json({ ok: false, message: 'Fight not found.' });
+    if (!previousMatch && !previousShadow) return res.status(404).json({ ok: false, message: 'Fight not found.' });
+    const feeEdit = previousMatch && req.body?.matchTokens !== undefined
+      ? getFightEntryFeeEdit(previousMatch, req.body.matchTokens) : null;
+    if (feeEdit?.error) return res.status(feeEdit.status).json({ ok: false, message: feeEdit.error });
+    if (feeEdit) {
+      delete update.matchTokens;
+      Object.assign(update, feeEdit.patch);
+    }
+    const Model = previousMatch ? Match : Shadow;
+    const filter = { _id: fightId, ...feeEdit?.condition };
+    const fight = Object.keys(update).length
+      ? await Model.findOneAndUpdate(filter, { $set: update }, { new: true }).lean()
+      : await Model.findOne(filter).lean();
+    if (!fight) return res.status(409).json({ ok: false, message: 'Fight settings changed. Refresh and try again.' });
+    clearPublicResponseCache();
+    if (feeEdit?.opened) schedulePrizePoolOpeningNotice(fight);
     const previouslyNotified = Boolean((previousMatch || previousShadow)?.notify);
     const notificationDelivery = update.notify === true && !previouslyNotified
       ? await sendFightPublishedNotices(fight)
       : null;
 
-    const entryFee = Math.max(0, Math.round(Number(fight.matchTokens) || 0));
+    const entryFee = Math.max(0, Math.round(Number(fight.optionalPrizeEntryFee ?? fight.matchTokens) || 0));
     const declaredPot = Math.max(0, Math.round(Number(fight.pot) || 0));
     const committedFunding = Math.min(declaredPot, Math.max(0, Number(fight.promoterStake) || 0) + Math.max(0, Number(fight.platformContribution) || 0));
     const breakEven = entryFee > 0 ? Math.ceil(Math.max(0, declaredPot - committedFunding) / entryFee) : 0;
@@ -23839,6 +23997,7 @@ app.post('/api/admin/fights/:fightId/prize-guard', verifyAdminToken, async (req,
       ok: true,
       fightId,
       matchTokens: fight.matchTokens,
+      optionalPrizeEntryFee: fight.optionalPrizeEntryFee,
       pot: fight.pot,
       promoterStake: fight.promoterStake || 0,
       platformContribution: fight.platformContribution || 0,
