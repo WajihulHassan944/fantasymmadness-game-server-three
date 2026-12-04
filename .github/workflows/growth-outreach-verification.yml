@@ -1,0 +1,47 @@
+name: Growth outreach (14 engines) verification
+# Verifies the global outreach system with real dependencies. Sends nothing:
+# every test uses in-memory fixtures and stub mail providers.
+on:
+  push:
+    branches: [feature/growth-outreach-14-engines]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --no-fund
+      - name: Outreach unit and HTTP tests
+        run: node --test growth-outreach-system.test.js growth-outreach-http.test.js
+      - name: Existing production Growth tests still pass
+        run: node --test growth-production-routing.test.js growth-production-activation.test.js growth-suppression-safety.test.js growth-gmail-smtp-provider.test.js growth-smtp-relay.test.js growth-prospect-research.test.js
+      - name: Owner console browser test
+        run: |
+          npx playwright install --with-deps chromium
+          node --test growth-outreach-console.browser.test.js
+        env:
+          OUTREACH_SCREENSHOT: outreach-console.png
+      - name: Build the production worker bundle
+        run: |
+          npm ci --prefix growth-worker-service --ignore-scripts
+          node growth-worker-service/prepare.cjs
+          test -f growth-worker-service/shared/growth-outreach-system.js
+          test -f growth-worker-service/shared/growth-outreach-engines.js
+          test -f growth-worker-service/shared/growth-outreach-contacts.js
+          test -f growth-worker-service/shared/growth-outreach-templates.js
+          test -f growth-worker-service/shared/growth-outreach-seeds.js
+          test ! -f growth-worker-service/shared/growth-outreach-memdb.test.helper.js
+          npm run build --prefix growth-worker-service
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: outreach-console-screenshot
+          path: outreach-console.png
+          if-no-files-found: ignore

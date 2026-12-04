@@ -23,7 +23,7 @@
     needs_check: ['Check the channel', 'bad', '!'], invite_prepared: ['Invitation approved', 'info', '✉'], invited: ['Invited', 'info', '✉'], active: ['Active affiliate', 'good', '✓'], paused: ['Paused', 'warn', '⏸'], declined: ['Declined', '', '✕'],
   };
   var NAV = [
-    ['overview', 'Overview', '⌂'], ['approvals', 'Campaign Approvals', '✓'], ['marketing', 'Marketing', '📣'], ['pr', 'Public Relations', '📰'],
+    ['overview', 'Overview', '⌂'], ['approvals', 'Campaign Approvals', '✓'], ['outreach', 'Global Outreach', '🌍'], ['marketing', 'Marketing', '📣'], ['pr', 'Public Relations', '📰'],
     ['affiliates', 'Affiliate Recruitment', '🤝'], ['publishing', 'Publishing', '📅'], ['posters','Posters','▧'], ['automation', 'Automation', '⚙'], ['analytics', 'Analytics', '📊'], ['revenue', 'Revenue Attribution', '$'], ['connections', 'Connections', '🔌'],
   ];
   var state = { pendingCount: null, alertCount: null }; var renders = 0;
@@ -144,7 +144,7 @@
   function token() { if(PRODUCTION)return productionToken; try { return sessionStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } }
   function setToken(t) { if(PRODUCTION){productionToken=t||'';return;} try { if (t) sessionStorage.setItem(TOKEN_KEY, t); else sessionStorage.removeItem(TOKEN_KEY); } catch (e) { /* ignore */ } }
   function api(method, path, body) {
-    if (PRODUCTION && method !== 'GET' && ['/admin/logout','/admin/autonomy/stop','/admin/autonomy/resume','/admin/acceptance/check'].indexOf(path) === -1 && !/^\/admin\/drafts\/[^/]+\/(approve|reject|edit|hold|resume-review)$/.test(path) && !/^\/admin\/distribution\/(?:pause|[^/]+\/(?:authorize|cancel))$/.test(path) && !/^\/admin\/(alerts\/[^/]+\/ack|jobs\/[^/]+\/requeue|preparation\/jobs\/[^/]+\/requeue|suppressions)$/.test(path)) return Promise.reject(new Error('Production preparation only. Campaign release, delivery and credential changes require separate authorization.'));
+    if (PRODUCTION && method !== 'GET' && ['/admin/logout','/admin/autonomy/stop','/admin/autonomy/resume','/admin/acceptance/check'].indexOf(path) === -1 && !/^\/admin\/drafts\/[^/]+\/(approve|reject|edit|hold|resume-review)$/.test(path) && !/^\/admin\/distribution\/(?:pause|[^/]+\/(?:authorize|cancel))$/.test(path) && !/^\/admin\/(alerts\/[^/]+\/ack|jobs\/[^/]+\/requeue|preparation\/jobs\/[^/]+\/requeue|suppressions)$/.test(path) && !/^\/admin\/outreach\/(?:batches\/[^/]+\/(?:approve|cancel)|pause|run|responses|engines\/[a-z0-9-]+\/auto)$/.test(path)) return Promise.reject(new Error('Production preparation only. Campaign release, delivery and credential changes require separate authorization.'));
     var headers = { Accept: 'application/json' };
     if (token()) headers.Authorization = 'Bearer ' + token();
     if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -1404,6 +1404,54 @@
     if (i >= 0) raw.slice(i + 1).split('&').forEach(function (kv) { if (!kv) return; var p = kv.split('='); params[decodeURIComponent(p[0])] = decodeURIComponent(p[1] || ''); });
     return { name: pages[name] ? name : 'overview', params: params };
   }
+
+  // ---------- Global outreach (14 engines) ----------
+  var OUTREACH_TYPES = [['reply', 'Replied'], ['interested', 'Interested'], ['not_interested', 'Not interested (stop)'], ['bounce', 'Bounced (stop)'], ['opt_out', 'Asked to opt out (stop)'], ['auto_reply', 'Auto-reply']];
+  pages.outreach = function (main) {
+    return Promise.all([api('GET', '/admin/outreach'), api('GET', '/admin/outreach/batches?status=pending_approval'), api('GET', '/admin/outreach/responses?limit=20')]).then(function (r) {
+      var s = r[0], pending = r[1].batches || [], responses = r[2].responses || [], pol = s.policy || {};
+      var state = !pol.sendingEnabled ? ['Sending is not switched on yet', 'warn'] : pol.emergencyStopped ? ['Emergency stop is on', 'bad'] : pol.paused ? ['Outreach is paused', 'warn'] : ['Sending is on', 'good'];
+      add(main, [
+        h('h1', { text: 'Global outreach — 14 engines' }),
+        h('div', { class: 'banner ' + state[1], testid: 'outreach-state' }, h('strong', { text: state[0] }), h('span', { text: ' · Sent today: ' + fmtNum(s.sentToday) + ' of ' + fmtNum(s.config.dailyCap) + ' daily limit · Batches of up to ' + s.config.batchSize + (s.config.postalAddressConfigured ? '' : ' · Business postal address missing (required before sending)') + (s.config.searchConfigured ? '' : ' · Web search not connected: engines use the starting list and podcasts only') })),
+        h('div', { class: 'outreach-actions' },
+          h('button', { class: 'btn', testid: 'btn-outreach-pause', text: pol.paused ? 'Resume outreach' : 'Pause outreach', onclick: function () { api('POST', '/admin/outreach/pause', { paused: !pol.paused }).then(function () { toast(pol.paused ? 'Outreach resumed.' : 'Outreach paused.', 'good'); route(); }).catch(fail); } }),
+          h('button', { class: 'btn', testid: 'btn-outreach-run', text: 'Run all engines now', onclick: function (ev) { ev.target.disabled = true; api('POST', '/admin/outreach/run', {}).then(function (x) { toast('Run finished. Emails sent this run: ' + x.run.delivery.sent + (x.run.delivery.reason ? ' (' + x.run.delivery.reason.replace(/_/g, ' ') + ')' : '') + '.', 'good'); route(); }).catch(fail); } })),
+        h('h2', { text: 'Batches waiting for your approval (' + pending.length + ')' })
+      ]);
+      if (!pending.length) main.appendChild(h('p', { text: 'Nothing waiting. New batches appear here as engines verify contacts.' }));
+      pending.forEach(function (b) {
+        var list = h('div', { testid: 'outreach-batch-emails' });
+        var card = h('article', { class: 'card', testid: 'outreach-batch' },
+          h('h3', { text: b.engine.replace(/-/g, ' ') + ' — ' + b.size + ' emails' }), h('p', { text: 'Created ' + when(b.createdAt) + ' · Batch ' + b.id }),
+          h('div', { class: 'outreach-actions' },
+            h('button', { class: 'btn', testid: 'btn-outreach-review', text: 'Review emails', onclick: function () { api('GET', '/admin/outreach/batches/' + encodeURIComponent(b.id)).then(function (d) { clear(list); d.emails.forEach(function (m) { list.appendChild(h('details', { class: 'notice' }, h('summary', { text: m.orgName + ' — ' + m.address }), h('p', { text: 'Subject: ' + m.subject }), h('pre', { style: 'white-space:pre-wrap', text: m.text }), h('p', { class: 'muted', text: m.contactBasis || '' }))); }); }).catch(fail); } }),
+            h('button', { class: 'btn primary', testid: 'btn-outreach-approve', text: 'Approve & send this batch', onclick: function () { modal({ title: 'Send ' + b.size + ' emails?', confirmLabel: 'Approve & send', body: h('p', { text: 'These emails go out from the business mailbox over the next runs, within the daily limit. Anyone who opts out, replies or bounces is skipped automatically. This cannot be unsent.' }), onConfirm: function () { return api('POST', '/admin/outreach/batches/' + encodeURIComponent(b.id) + '/approve', { confirmation: 'SEND THIS BATCH' }); } }).then(function (ok) { if (ok) { toast('Batch approved.', 'good'); route(); } }).catch(fail); } }),
+            h('button', { class: 'btn danger', testid: 'btn-outreach-cancel', text: 'Cancel batch', onclick: function () { api('POST', '/admin/outreach/batches/' + encodeURIComponent(b.id) + '/cancel', {}).then(function () { toast('Batch cancelled.', 'good'); route(); }).catch(fail); } })),
+          list);
+        main.appendChild(card);
+      });
+      var table = h('table', { class: 'data', testid: 'outreach-engines' }, h('thead', null, h('tr', null, ['Engine', 'Verified contacts', 'Waiting approval', 'Sent', 'Replies', 'No contact found', 'Automatic sending', ''].map(function (t) { return h('th', { text: t }); }))));
+      var tb = h('tbody'); table.appendChild(tb);
+      s.engines.forEach(function (e) {
+        var auto = h('button', { class: 'btn small', testid: 'btn-outreach-auto', text: e.autoApprove ? 'Turn off' : 'Turn on', onclick: function () {
+          if (e.autoApprove) return api('POST', '/admin/outreach/engines/' + e.slug + '/auto', { enabled: false }).then(function () { toast('Automatic sending off for ' + e.name + '.', 'good'); route(); }).catch(fail);
+          var phrase = 'AUTO-SEND ' + e.slug.toUpperCase(); var input = h('input', { type: 'text', 'aria-label': 'Confirmation phrase' });
+          modal({ title: 'Send ' + e.name + ' batches automatically?', confirmLabel: 'Turn on', body: h('div', null, h('p', { text: 'New batches for this engine will be sent without waiting for you, within the daily limit. You can turn this off or pause outreach at any time.' }), h('p', null, 'Type ', h('code', { text: phrase }), ' to confirm.'), input), onConfirm: function () { return api('POST', '/admin/outreach/engines/' + e.slug + '/auto', { enabled: true, confirmation: input.value.trim() }); } }).then(function (ok) { if (ok) { toast('Automatic sending on for ' + e.name + '.', 'good'); route(); } }).catch(fail);
+        } });
+        tb.appendChild(h('tr', null, h('td', null, h('strong', { text: e.id + '. ' + e.name }), e.priority === 1 ? h('span', { class: 'chip good', text: 'Priority' }) : null), h('td', { text: fmtNum(e.prospects.verified + e.prospects.queued) }), h('td', { text: fmtNum(e.emails.pending_approval) }), h('td', { text: fmtNum(e.emails.sent) }), h('td', { text: fmtNum(e.replies) }), h('td', { text: fmtNum(e.prospects.no_contact) }), h('td', { text: e.autoApprove ? 'On' : 'Off' }), h('td', null, auto)));
+      });
+      add(main, [h('h2', { text: 'Engines' }), h('div', { class: 'table-wrap' }, table)]);
+      var addr = h('input', { type: 'email', placeholder: 'their email address', 'aria-label': 'Email address' });
+      var type = h('select', { 'aria-label': 'Response type' }, OUTREACH_TYPES.map(function (t) { return h('option', { value: t[0], text: t[1] }); }));
+      var note = h('input', { type: 'text', placeholder: 'note (optional)', 'aria-label': 'Note' });
+      add(main, [h('h2', { text: 'Record a response' }), h('p', { text: 'Replies, bounces and opt-outs stop further emails to that address. Opt-outs from the unsubscribe link are recorded automatically.' }),
+        h('div', { class: 'outreach-actions' }, addr, type, note, h('button', { class: 'btn', testid: 'btn-outreach-response', text: 'Save response', onclick: function () { api('POST', '/admin/outreach/responses', { address: addr.value.trim(), type: type.value, note: note.value }).then(function () { toast('Response saved.', 'good'); route(); }).catch(fail); } })),
+        h('h2', { text: 'Recent responses' })]);
+      if (!responses.length) main.appendChild(h('p', { text: 'No responses recorded yet.' }));
+      responses.forEach(function (x) { main.appendChild(h('p', { class: 'notice', text: when(x.at) + ' · ' + x.address + ' · ' + x.type.replace(/_/g, ' ') + (x.note ? ' · ' + x.note : '') })); });
+    });
+  };
   function route() {
     if (!token()) return renderLogin();
     var r = parse(); var main = shell(r.name); tellParent(r.name);
@@ -1412,7 +1460,7 @@
       if(PRODUCTION){
         main.prepend(h('div',{class:'banner info',testid:'production-preparation-banner'},h('strong',{text:ISOLATED_PREVIEW?'Isolated Growth Preview':'Production Growth preparation'}),h('span',{text:'Preparation runs unattended. Distribution requires verified providers and exact owner approval. Payment changes and automatic approvals are disabled.'}),h('button',{class:'btn danger',testid:'production-emergency-stop',text:'Emergency stop Growth',onclick:function(){modal({title:'Stop preparation and distribution?',body:h('p',{text:'This stops preparation and blocks new distribution attempts. An in-flight provider request may still complete. Existing records and connections remain unchanged.'}),onConfirm:function(){return api('POST','/admin/autonomy/stop',{});}}).then(route).catch(fail);}})));
         var resume=h('button',{class:'btn',testid:'production-resume-preparation',text:'Resume preparation',disabled:true,onclick:function(){modal({title:'Resume autonomous preparation?',body:h('p',{text:'Resume research and draft preparation only. Distribution retains its separate provider, approval and emergency-stop controls. Automatic approvals remain disabled.'}),onConfirm:function(){return api('POST','/admin/autonomy/resume',{confirmation:'ACTIVATE PRODUCTION PREPARATION ONLY'});}}).then(route).catch(fail);}});main.querySelector('[data-testid=production-preparation-banner]').appendChild(resume);api('GET','/health').then(function(s){resume.disabled=s.scheduler?.enabled!==false;resume.title=s.scheduler?.enabled?'Preparation is already running.':'Resume the stopped preparation worker.';}).catch(function(){resume.title='Current worker status could not be verified.';});
-        main.querySelectorAll('button').forEach(function(b){if(!b.hasAttribute('data-content-review') && ['btn-ack','btn-requeue','btn-add-optout','btn-preparation-requeue'].indexOf(b.getAttribute('data-testid'))===-1 && /approve|publish|send|schedule|connect|disconnect|refresh.*token|generate|block.*artwork|allow.*artwork|record correction|reject prospect|opt out|run now|check for new|check now|add to do-not|invitation|onboard|mark|retry|requeue/i.test(b.textContent)){b.disabled=true;b.title='Requires a separately authorized operation; production preparation remains active.';}});
+        main.querySelectorAll('button').forEach(function(b){if(!b.hasAttribute('data-content-review') && ['btn-ack','btn-requeue','btn-add-optout','btn-preparation-requeue','btn-outreach-approve','btn-outreach-cancel','btn-outreach-pause','btn-outreach-run','btn-outreach-auto','btn-outreach-response','btn-outreach-review'].indexOf(b.getAttribute('data-testid'))===-1 && /approve|publish|send|schedule|connect|disconnect|refresh.*token|generate|block.*artwork|allow.*artwork|record correction|reject prospect|opt out|run now|check for new|check now|add to do-not|invitation|onboard|mark|retry|requeue/i.test(b.textContent)){b.disabled=true;b.title='Requires a separately authorized operation; production preparation remains active.';}});
       }
  if (state.pendingCount === null) refreshCounts(); else paintBadges(); })
       .catch(function (e) { if (e && e.silent) return; clear(main).appendChild(h('div', { class: 'banner bad', testid: 'page-error' }, h('span', { class: 'ico', text: '!' }), h('div', null, h('strong', { text: 'Could not load this page.' }), (e && e.message) || 'Request failed', ' ', h('button', { class: 'btn small', text: 'Try again', onclick: route })))); });

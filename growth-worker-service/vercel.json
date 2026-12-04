@@ -11,6 +11,10 @@
     {
       "path": "/api/growth/internal/distribution",
       "schedule": "*/15 * * * *"
+    },
+    {
+      "path": "/api/growth/internal/outreach",
+      "schedule": "*/15 * * * *"
     }
   ]
 }

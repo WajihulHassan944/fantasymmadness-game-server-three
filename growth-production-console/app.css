@@ -243,3 +243,7 @@ html.embedded .modal footer { position: sticky; bottom: 0; background: var(--car
 [data-testid="production-preparation-banner"]>strong{flex-basis:100%;word-break:normal;overflow-wrap:normal}
 [data-testid="production-preparation-banner"]>span{flex:1 1 240px;min-width:0}
 [data-testid="production-preparation-banner"]>button{flex:0 0 auto;min-width:180px;white-space:normal;word-break:normal;overflow-wrap:normal}
+
+/* Global outreach page */
+.outreach-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0 16px}
+.outreach-actions input,.outreach-actions select{min-width:180px}
