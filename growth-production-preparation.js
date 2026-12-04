@@ -3,7 +3,7 @@ const crypto=require('node:crypto');
 const {assertProductionDatabase,productionReadOnlyFetch,preparationCollectionName}=require('./growth-production-preparation-config');
 // Only this validated composition root can open the new production namespace.
 // No staging copy, affiliate signup, OAuth exchange, payment or send API exists.
-async function createProductionPreparation({rawDb,config,secrets,fetchImpl,verifiedOwnerIds,originalConnections=null,metaVerifier=null,clock=()=>new Date(),runtimeFactory,distributionFactory}={}){
+async function createProductionPreparation({rawDb,config,secrets,fetchImpl,verifiedOwnerIds,originalConnections=null,metaVerifier=null,clock=()=>new Date(),runtimeFactory,distributionFactory,outreachFactory}={}){
  assertProductionDatabase(rawDb,config);
  const PREFIX=config.collectionPrefix,environment=config.environment||'production';
  const owners=config.autonomy.owners;
@@ -16,6 +16,9 @@ async function createProductionPreparation({rawDb,config,secrets,fetchImpl,verif
  const runtime=(runtimeFactory||require('./growth-runtime').createGrowthRuntime)({db,config,secrets,provider,fetchImpl:productionReadOnlyFetch(fetchImpl),alertSender:null});
  await runtime.init();
  const distribution=distributionFactory?await distributionFactory({runtime,db,config}):null;
+ // Global outreach (14 engines): separate collections, shared suppression list and emergency stop.
+ const outreach=outreachFactory?await outreachFactory({runtime,db,config}):null;
+ if(outreach)await outreach.init();
  if(distribution)await distribution.init();
  const settings=runtime.collections.settings,cycles=db.collection('preparation_cycles');
  await settings.updateOne({_id:'production-preparation'},{$setOnInsert:{enabled:false,environment,database:rawDb.databaseName,schemaVersion:1,generation:'production-preparation-v1',createdAt:clock().toISOString()},$set:{ownerCount:owners.length,approvalMode:'owner_required',publishingEnabled:false,outboundEnabled:false}},{upsert:true});
@@ -111,6 +114,6 @@ async function createProductionPreparation({rawDb,config,secrets,fetchImpl,verif
   if(route==='suppressions'){const address=String(body.address||'').trim();if(address.length>254||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address))return{ok:false,reason:'valid_email_required'};await runtime.suppression.suppress(address,{source:'operator',reason:body.reason,now:clock()});await runtime.collections.audit.insertOne({action:'suppress',admin:owner,at:clock().toISOString()});return{ok:true};}
   return{ok:false,reason:'owner_action_not_available'};
  }
- return{unsubscribe:runtime.unsubscribe,distribution,verifiedOwnerIds:owners,cycle,status,activate,handover,stop,read,recordOwnerAcceptance,workerReceipts,posterImage,preparePosterAssets,ownerAction,reviewDraft,sessionCollections:{nonces:runtime.collections.ssoNonces,revocations:runtime.collections.sessionRevocations,audit:runtime.collections.audit}};
+ return{unsubscribe:runtime.unsubscribe,distribution,outreach,verifiedOwnerIds:owners,cycle,status,activate,handover,stop,read,recordOwnerAcceptance,workerReceipts,posterImage,preparePosterAssets,ownerAction,reviewDraft,sessionCollections:{nonces:runtime.collections.ssoNonces,revocations:runtime.collections.sessionRevocations,audit:runtime.collections.audit}};
 }
 module.exports={createProductionPreparation};
