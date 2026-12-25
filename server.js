@@ -11605,6 +11605,29 @@ function buildLeaderboardDisplayName(user = {}, fallbackId = '') {
     `Player ${String(fallbackId).slice(-6)}`;
 }
 
+// The only player details a public leaderboard may send. This is a list of what is allowed, not of what is
+// removed, so a new account field can never appear here by accident. Real names, email, phone, address,
+// balances, plans and payment preferences must never be added.
+function toPublicLeaderboardRow(row = {}) {
+  const id = String(row._id || '');
+  const chosen = String(row.publicName || '').trim();
+  const looksPrivate = /@/.test(chosen) || chosen.replace(/\D/g, '').length >= 7;
+  const name = chosen && !looksPrivate ? chosen : `Player ${id.slice(-6)}`;
+  return {
+    _id: id,
+    displayName: name,
+    playerName: name,
+    name,
+    profileUrl: /^(https?:\/\/|\/|data:image\/)/i.test(String(row.profileUrl || '')) ? String(row.profileUrl) : '',
+    rank: row.rank,
+    globalRank: row.globalRank,
+    tierRank: row.tierRank,
+    skillTier: row.skillTier,
+    totalPoints: row.totalPoints,
+    points: row.points,
+  };
+}
+
 async function buildClassicLeaderboard({ limit = 10, tier = 'global' } = {}) {
   const resolvedLimit = parsePositiveInteger(limit, 10, 100);
 
@@ -11694,6 +11717,7 @@ async function buildClassicLeaderboard({ limit = 10, tier = 'global' } = {}) {
         _id: user._id || id,
         playerName: user.playerName || user.username || buildLeaderboardDisplayName(user, id),
         displayName: buildLeaderboardDisplayName(user, id),
+        publicName: user.playerName || user.username || '',
         totalPoints: 0,
         points: 0,
         matchesPlayed: 0,
@@ -11889,7 +11913,8 @@ async function buildClassicLeaderboard({ limit = 10, tier = 'global' } = {}) {
   const leaderboard = (requestedTier === 'global'
     ? rowsWithTiers
     : rowsWithTiers.filter((row) => row.skillTier === requestedTier))
-    .slice(0, resolvedLimit);
+    .slice(0, resolvedLimit)
+    .map(toPublicLeaderboardRow);
 
   return {
     leaderboard,
