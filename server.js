@@ -7419,7 +7419,7 @@ app.post('/register', submitLimiter, async (req, res) => {
     // the backend, which silently drops every outgoing email including this
     // one). Previously this threw a 500 after the account existed, leaving
     // the user stuck with no account confirmation and no email, ever.
-    const verificationLink = `https://fantasymmadness-game-server-three.vercel.app/verify-email?token=${verificationToken}`;
+    const verificationLink = `https://fantasymmadness-game-server-three-taupe.vercel.app/verify-email?token=${verificationToken}`;
     try {
       await sendTransactionalMail({
         to: email,
@@ -7466,7 +7466,7 @@ app.post('/resend-verification', submitLimiter, async (req, res) => {
     const verificationToken = crypto.randomBytes(20).toString('hex');
     user.verificationToken = verificationToken;
     await user.save();
-    const verificationLink = `https://fantasymmadness-game-server-three.vercel.app/verify-email?token=${verificationToken}`;
+    const verificationLink = `https://fantasymmadness-game-server-three-taupe.vercel.app/verify-email?token=${verificationToken}`;
     try {
       await sendTransactionalMail({
         to: email,
@@ -27374,6 +27374,13 @@ app.use((req, _res, next) => {
   if (Date.now() - lastOpportunisticSweep < OPPORTUNISTIC_SWEEP_MS) return;
   lastOpportunisticSweep = Date.now();
   sweepShortFights().catch((error) => console.warn('Opportunistic sweep failed:', error.message));
+});
+
+
+// FM INSTANT PLAY. Off unless INSTANT_PLAY_ENV=on. Additive: its own collections, no payment code, no changes to existing routes.
+require('./instant-play')({
+  app, mongoose, verifyToken, verifyAdminToken, requirePlayer: requireScope(TOKEN_SCOPES.PLAYER),
+  checkPlayEligibility, rateLimit, User, Shadow, ProWrestlingMatch,
 });
 
 
