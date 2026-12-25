@@ -8,6 +8,7 @@ const { PTS, SPORTS, officialErrors } = require('./rules');
 const OWNER_FIX = {
   '671a8ad617ad6752ffd1c22f': { skip: 'Video game gameplay, not a real fight' },
   '66ee19d922a1cfee02c10738': { sport: 'boxing' },
+  '670472bece8c1629c2c6b9c7': { skip: 'On hold until the owner confirms its scores and the full names' },
 };
 const txt = v => String(v ?? '').trim();
 /* Spelling fixed while copying. The registry itself is not changed, and the owner can still edit any name. */

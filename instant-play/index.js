@@ -15,8 +15,10 @@ const dayKey = t => new Date(t).toLocaleDateString('en-CA', { timeZone: 'America
 
 module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyAdminToken, requirePlayer, checkPlayEligibility, rateLimit, User, Shadow, ProWrestlingMatch }) {
   if (process.env.INSTANT_PLAY_ENV !== 'on') { console.log('FM INSTANT PLAY is off. It runs only where INSTANT_PLAY_ENV=on.'); return null; }
+  /* Private testing keeps everything in its own instantplaytest_ collections, so nothing from a test can appear at launch. */
+  const box = process.env.INSTANT_PLAY_TEST === 'on' ? 'instantplaytest_' : 'instantplay_';
   const vault = makeVault(process.env.INSTANT_PLAY_KEY), Mixed = mongoose.Schema.Types.Mixed, opt = { versionKey: false, minimize: false };
-  const mk = (name, shape, index = []) => { const s = new mongoose.Schema({ _id: String, ...shape }, { ...opt, collection: 'instantplay_' + name.toLowerCase() }); index.forEach(i => s.index(i)); return mongoose.models['InstantPlay' + name] || mongoose.model('InstantPlay' + name, s); };
+  const mk = (name, shape, index = []) => { const s = new mongoose.Schema({ _id: String, ...shape }, { ...opt, collection: box + name.toLowerCase() }); index.forEach(i => s.index(i)); return mongoose.models['InstantPlay' + name] || mongoose.model('InstantPlay' + name, s); };
   const Fight = mk('Fights', { src: String, sport: String, a: String, b: String, date: String, venue: String, rounds: Number, on: Boolean, status: String, ver: Boolean, sample: Boolean, video: String, vurl: String, style: Number, image: String, regImage: String, broken: Boolean, feat: Boolean, women: Boolean, look: Mixed, moves: Mixed, ia: String, ib: String, enc: String, version: Number, uses: { type: Number, default: 0 }, at: Number }, [{ sport: 1, status: 1 }]);
   const Player = mk('Players', { who: String, held: { type: Mixed, default: {} }, topups: { type: Number, default: 0 } });
   const Challenge = mk('Challenges', { playerId: String, who: String, sport: String, rounds: Number, mode: String, posterId: String, status: String, seen: Boolean, repeat: Boolean, pct: Number, fee: Number, prize: Number, reward: Mixed, open: Boolean, code: String, sealed: String, fightId: String, fightVersion: Number, picks: Mixed, cur: Number, at: Number, day: String, lockedAt: Number, doneAt: Number, score: Number, target: Number, max: Number, sum: Mixed, win: Boolean, coins: Number, net: String }, [{ playerId: 1, at: -1 }, { status: 1, doneAt: -1 }]);
@@ -248,6 +250,6 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
     const e = await Challenge.findById(String(req.params.id)).lean(); if (!e) throw err(404, 'NO_ENTRY', 'That challenge could not be found.'); if (e.status === 'void') return { ok: true };
     await Challenge.updateOne({ _id: e._id }, { $set: { status: 'void', coins: 0 } }); await freeSlot(e.playerId, e._id); note('owner', `Challenge canceled${e.fee ? `. The simulated $${e.fee} entry was returned` : ''}`, boss(req), e._id); return { ok: true };
   }));
-  console.log('FM INSTANT PLAY is on. Real money: off, with no payment code.');
+  console.log('FM INSTANT PLAY is on' + (box === 'instantplaytest_' ? ' for private testing' : '') + '. Real money: off, with no payment code.');
   return { Fight, Player, Challenge, Config, Log, vault, fightsNow };
 };
