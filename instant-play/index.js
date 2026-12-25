@@ -14,9 +14,11 @@ const cut = (v, n) => String(v ?? '').replace(/[\u0000-\u001f]/g, ' ').trim().sl
 const dayKey = t => new Date(t).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
 
 module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyAdminToken, requirePlayer, checkPlayEligibility, rateLimit, User, Shadow, ProWrestlingMatch }) {
-  if (process.env.INSTANT_PLAY_ENV !== 'on') { console.log('FM INSTANT PLAY is off. It runs only where INSTANT_PLAY_ENV=on.'); return null; }
+  /* The private preview of the fm-instant-play branch turns itself on, in test mode only. The live server needs its settings. */
+  const preview = process.env.VERCEL_ENV === 'preview' && process.env.VERCEL_GIT_COMMIT_REF === 'fm-instant-play';
+  if (process.env.INSTANT_PLAY_ENV !== 'on' && !(preview && !process.env.INSTANT_PLAY_ENV)) { console.log('FM INSTANT PLAY is off. It runs only where INSTANT_PLAY_ENV=on.'); return null; }
   /* Private testing keeps everything in its own instantplaytest_ collections, so nothing from a test can appear at launch. */
-  const box = process.env.INSTANT_PLAY_TEST === 'on' ? 'instantplaytest_' : 'instantplay_';
+  const box = process.env.INSTANT_PLAY_TEST === 'on' || preview ? 'instantplaytest_' : 'instantplay_';
   /* For private testing only, the lock is made from the server's existing secret, so no new key has to be handled. Launch needs its own INSTANT_PLAY_KEY. */
   const key = process.env.INSTANT_PLAY_KEY || (box === 'instantplaytest_' && process.env.JWT_SECRET ? crypto.createHmac('sha256', process.env.JWT_SECRET).update('fm-instant-play-test').digest('hex') : '');
   const vault = makeVault(key), Mixed = mongoose.Schema.Types.Mixed, opt = { versionKey: false, minimize: false };
