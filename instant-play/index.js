@@ -4,7 +4,7 @@
    - There is no payment code here. The $5 entry is pretend money, and REAL_MONEY cannot be switched on by a setting.
    - The fight, its maximum and its target are chosen and kept here. A customer receives them only after the card is locked. */
 const crypto = require('crypto');
-const R = require('./rules'), makeVault = require('./vault'), { fromRegistry } = require('./registry');
+const R = require('./rules'), makeVault = require('./vault'), { fromRegistry } = require('./registry'), VERIFIED = require('./verified');
 const REAL_MONEY = false, SIM_START = 50;
 const DEFAULTS = Object.freeze({ open: true, freeOn: true, paidOn: true, sports: { boxing: true, mma: true, kickboxing: true, bareknuckle: true, wrestling: true }, pct: 60, showTarget: false, win: 500, play: 50, fee: 5, prize: null, max: 20, minFree: 0, restAfter: 0, staff: '', rev: 4 });
 const err = (status, code, message, extra) => Object.assign(new Error(message), { status, code, extra });
@@ -48,7 +48,22 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
   /* Kept for three seconds and cleared on every owner change, so a busy page does not unlock every fight each time. */
   let memo = null; const clear = () => { memo = null; };
   async function fightsNow(sport, pct) { if (memo && memo.pct === pct && Date.now() - memo.at < 3000) return memo.L.filter(x => !sport || x.f.sport === sport); const at = Date.now(), all = await readFights(pct); memo = { pct, at, L: all }; return all.filter(x => !sport || x.f.sport === sport); }
-  async function readFights(pct) { const sport = ''; const L = await Fight.find({ status: 'approved', on: true, ...(sport ? { sport } : {}) }).lean(), out = []; for (const f of L) { const off = playable(f); if (!off) continue; const max = R.maxScore(f.sport, off); if (R.reachable(f.sport, off, R.targetAt(max, pct))) out.push({ f, off, max }); } return out; }
+  /* Private testing only. Copies the owner's verified fights from the registry into the test collections, once per server start.
+     There is no address for this, so nobody can call it, and it takes no input. It only reads the registry, adds missing copies,
+     and never changes a fight that is already here. The owner pages still need the administrator sign-in. */
+  let loading = null;
+  async function loadVerified() {
+    const ids = Object.keys(VERIFIED), have = new Set((await Fight.find({ _id: { $in: ids.map(i => 'reg-' + i) } }).select('_id').lean()).map(f => f._id)), need = ids.filter(i => !have.has('reg-' + i)); if (!need.length) return;
+    let added = 0; const left = [];
+    for (const m of await Shadow.find({ _id: { $in: need } }).lean()) {
+      const x = fromRegistry(m); if (!x.f || sha('fmip|' + x.id + '|' + JSON.stringify(x.off)).slice(0, 24) !== VERIFIED[x.id] || !R.ROUNDS[x.f.sport].includes(x.f.rounds)) { left.push(x.id); continue; }
+      const id = 'reg-' + x.id; try { await Fight.create({ _id: id, src: 'registry', ...x.f, on: true, status: 'approved', ver: true, sample: false, video: 'simulation', image: '', enc: vault.lock('fight:' + id, x.off), version: 1, uses: 0, at: Date.now() }); added++; } catch (e) { if (e.code !== 11000 && !/duplicate key/i.test(e.message)) throw e; }
+    }
+    if (left.length) console.log('Instant Play left out fights that no longer match what was verified:', left.join(', '));
+    if (added) note('owner', `${added} verified ${added === 1 ? 'fight' : 'fights'} copied for private testing`, 'Server import');
+  }
+  const testFights = () => box === 'instantplaytest_' ? (loading ||= loadVerified().catch(e => { loading = null; console.error('Instant Play import failed:', e.message); })) : null;
+  async function readFights(pct) { await testFights(); const sport = ''; const L = await Fight.find({ status: 'approved', on: true, ...(sport ? { sport } : {}) }).lean(), out = []; for (const f of L) { const off = playable(f); if (!off) continue; const max = R.maxScore(f.sport, off); if (R.reachable(f.sport, off, R.targetAt(max, pct))) out.push({ f, off, max }); } return out; }
   /* Typical number ranges need enough fights that they say nothing about one of them. */
   function typical(L) { const out = {}; for (const k in R.SPORTS) { const M = L.filter(x => x.f.sport === k && !x.f.sample); if (M.length < 8) continue; const all = M.flatMap(x => x.off.stats.flat()); out[k] = R.SPORTS[k].stats.map((_, q) => { const v = all.map(r => r[q]).sort((a, b) => a - b), at = p => v[Math.floor(p * (v.length - 1))]; return [at(.1), at(.9)]; }); } return out; }
   const balanceOf = (p, E) => SIM_START + p.topups * 50 + E.filter(e => e.status !== 'void').reduce((t, e) => t - (e.fee || 0) + (e.status === 'done' && e.win ? e.prize || 0 : 0), 0);

@@ -126,9 +126,13 @@ const defaultAllowedOrigins = [
    'https://www.suckapunch.online'
 ];
 
+// Private FM INSTANT PLAY test address. Accepted only while private testing is on.
+const INSTANT_PLAY_TEST_ORIGIN = 'https://part6.fantasymmadness.com';
+
 const allowedOrigins = [
   ...new Set([
     ...defaultAllowedOrigins,
+    ...(process.env.INSTANT_PLAY_TEST === 'on' ? [INSTANT_PLAY_TEST_ORIGIN] : []),
     ...String(process.env.CORS_ORIGINS || '')
       .split(',')
       .map((origin) => origin.trim())
@@ -156,7 +160,7 @@ app.use((req, res, next) => {
   const isCampaignWrite = (req.method === 'POST' &&
     /^(?:\/addMatch|\/activate-match\/[^/]+|\/update-match-status-shadow\/[^/]+|\/api\/matches\/[^/]+\/promotional-video|\/api\/affiliates\/me\/promotions\/[^/]+\/announce|\/api\/admin\/affiliates\/[^/]+\/campaigns\/[^/]+\/unpublish)\/?$/i.test(req.path))
     || (req.method === 'DELETE' && /^\/api\/matches\/[^/]+\/?$/i.test(req.path));
-  if (isCampaignWrite && /^https:\/\/fmm-ver2-[a-z0-9-]+\.vercel\.app$/i.test(req.get('Origin') || '')) {
+  if (isCampaignWrite && (req.get('Origin') === INSTANT_PLAY_TEST_ORIGIN || /^https:\/\/fmm-ver2-[a-z0-9-]+\.vercel\.app$/i.test(req.get('Origin') || ''))) {
     return res.status(403).json({
       code: 'PREVIEW_READ_ONLY',
       message: 'Preview cannot change live campaigns. Open the live back office to make changes.',
