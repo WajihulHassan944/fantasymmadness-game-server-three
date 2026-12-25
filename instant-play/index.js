@@ -17,7 +17,9 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
   if (process.env.INSTANT_PLAY_ENV !== 'on') { console.log('FM INSTANT PLAY is off. It runs only where INSTANT_PLAY_ENV=on.'); return null; }
   /* Private testing keeps everything in its own instantplaytest_ collections, so nothing from a test can appear at launch. */
   const box = process.env.INSTANT_PLAY_TEST === 'on' ? 'instantplaytest_' : 'instantplay_';
-  const vault = makeVault(process.env.INSTANT_PLAY_KEY), Mixed = mongoose.Schema.Types.Mixed, opt = { versionKey: false, minimize: false };
+  /* For private testing only, the lock is made from the server's existing secret, so no new key has to be handled. Launch needs its own INSTANT_PLAY_KEY. */
+  const key = process.env.INSTANT_PLAY_KEY || (box === 'instantplaytest_' && process.env.JWT_SECRET ? crypto.createHmac('sha256', process.env.JWT_SECRET).update('fm-instant-play-test').digest('hex') : '');
+  const vault = makeVault(key), Mixed = mongoose.Schema.Types.Mixed, opt = { versionKey: false, minimize: false };
   const mk = (name, shape, index = []) => { const s = new mongoose.Schema({ _id: String, ...shape }, { ...opt, collection: box + name.toLowerCase() }); index.forEach(i => s.index(i)); return mongoose.models['InstantPlay' + name] || mongoose.model('InstantPlay' + name, s); };
   const Fight = mk('Fights', { src: String, sport: String, a: String, b: String, date: String, venue: String, rounds: Number, on: Boolean, status: String, ver: Boolean, sample: Boolean, video: String, vurl: String, style: Number, image: String, regImage: String, broken: Boolean, feat: Boolean, women: Boolean, look: Mixed, moves: Mixed, ia: String, ib: String, enc: String, version: Number, uses: { type: Number, default: 0 }, at: Number }, [{ sport: 1, status: 1 }]);
   const Player = mk('Players', { who: String, held: { type: Mixed, default: {} }, topups: { type: Number, default: 0 } });
