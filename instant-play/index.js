@@ -16,11 +16,13 @@ const dayKey = t => new Date(t).toLocaleDateString('en-CA', { timeZone: 'America
 module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyAdminToken, requirePlayer, checkPlayEligibility, rateLimit, User, Shadow, ProWrestlingMatch, testers = [] }) {
   /* The private preview of the fm-instant-play branch turns itself on, in test mode only. The live server needs its settings. */
   const preview = process.env.VERCEL_ENV === 'preview' && process.env.VERCEL_GIT_COMMIT_REF === 'fm-instant-play';
-  if (process.env.INSTANT_PLAY_ENV !== 'on' && !(preview && !process.env.INSTANT_PLAY_ENV)) { console.log('FM INSTANT PLAY is off. It runs only where INSTANT_PLAY_ENV=on.'); return null; }
+  /* THE LAUNCH VERSION. Only as the live production release does it open to customers. Anywhere else it stays private like before. */
+  const live = process.env.VERCEL_ENV === 'production' && process.env.INSTANT_PLAY_ENV !== 'off';
+  if (!live && process.env.INSTANT_PLAY_ENV !== 'on' && !(preview && !process.env.INSTANT_PLAY_ENV)) { console.log('FM INSTANT PLAY is off. It runs only where INSTANT_PLAY_ENV=on.'); return null; }
   /* Private testing keeps everything in its own instantplaytest_ collections, so nothing from a test can appear at launch. */
-  const box = process.env.INSTANT_PLAY_TEST === 'on' || preview ? 'instantplaytest_' : 'instantplay_';
-  /* For private testing only, the lock is made from the server's existing secret, so no new key has to be handled. Launch needs its own INSTANT_PLAY_KEY. */
-  const key = process.env.INSTANT_PLAY_KEY || (box === 'instantplaytest_' && process.env.JWT_SECRET ? crypto.createHmac('sha256', process.env.JWT_SECRET).update('fm-instant-play-test').digest('hex') : '');
+  const box = !live && (process.env.INSTANT_PLAY_TEST === 'on' || preview) ? 'instantplaytest_' : 'instantplay_';
+  /* The lock is made from the server's existing secret, so no new key has to be handled. Testing and launch have different locks. INSTANT_PLAY_KEY replaces it. */
+  const keyFor = name => process.env.INSTANT_PLAY_KEY || (process.env.JWT_SECRET ? crypto.createHmac('sha256', process.env.JWT_SECRET).update(name).digest('hex') : ''), key = keyFor(box === 'instantplaytest_' ? 'fm-instant-play-test' : 'fm-instant-play');
   const vault = makeVault(key), Mixed = mongoose.Schema.Types.Mixed, opt = { versionKey: false, minimize: false };
   const mk = (name, shape, index = []) => { const s = new mongoose.Schema({ _id: String, ...shape }, { ...opt, collection: box + name.toLowerCase() }); index.forEach(i => s.index(i)); return mongoose.models['InstantPlay' + name] || mongoose.model('InstantPlay' + name, s); };
   const Fight = mk('Fights', { src: String, sport: String, a: String, b: String, date: String, venue: String, rounds: Number, on: Boolean, status: String, ver: Boolean, sample: Boolean, video: String, vurl: String, style: Number, image: String, regImage: String, broken: Boolean, feat: Boolean, women: Boolean, look: Mixed, moves: Mixed, ia: String, ib: String, enc: String, version: Number, regHash: String, regOk: Boolean, uses: { type: Number, default: 0 }, at: Number }, [{ sport: 1, status: 1 }]);
@@ -73,7 +75,17 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
     if (mongoose.isValidObjectId(id)) { m = await Shadow.findById(id).populate(who).lean(); if (!m && ProWrestlingMatch) m = await ProWrestlingMatch.findById(id).lean(); }
     const w = m && weigh(named(m)); return !!w && w.good && w.x.f.sport === f.sport && w.x.f.rounds === f.rounds && w.hash === copyPrint(f);
   }
+  /* Once, at the first public reading: the owner's own settings, posters, video links and fight choices come over from private testing.
+     No player, challenge, score, balance or log is copied, and the test records are left as they are. */
+  async function carryOver() {
+    if (!live || await Fight.estimatedDocumentCount()) return;
+    const from = n => mongoose.connection.db.collection('instantplaytest_' + n), old = makeVault(keyFor('fm-instant-play-test')), add = (M, x) => M.create(x).catch(e => { if (e.code !== 11000) throw e; });
+    for (const c of await from('config').find().toArray()) await add(Config, c);
+    for (const p of await from('posters').find().toArray()) await add(Poster, { ...p, body: Buffer.from(p.body.buffer || p.body) });
+    for (const f of await from('fights').find().toArray()) try { await add(Fight, { ...f, enc: vault.lock('fight:' + f._id, old.open('fight:' + f._id, f.enc)), regHash: '', regOk: false, uses: 0 }); } catch (e) { console.error('Instant Play could not carry a test fight over:', e.message); }
+  }
   async function readRegistry() {
+    await carryOver();
     const rows = await registryRows(), show = new Map(), tally = { same: 0, fixed: [], shut: [] }, have = new Map((await Fight.find({ src: 'registry' }).lean()).map(f => [f._id, f])), fresh = [];
     for (const m of rows) {
       const id = 'reg-' + String(m._id), old = have.get(id), { d, x, good, hash, ok } = weigh(m); if (d) show.set(id, d); have.delete(id);
@@ -225,7 +237,7 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
   const allowed = new Set([...testers, ...String(process.env.INSTANT_PLAY_TESTERS || '').split(/[\s,;]+/)].map(x => String(x || '').trim().toLowerCase()).filter(Boolean));
   const refuse = (res, status, code, message) => res.status(status).set({ 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' }).json({ code, message });
   const testersOnly = (req, res, next) => {
-    if (process.env.INSTANT_PLAY_PUBLIC === 'on' || /^\/admin(\/|$)/i.test(req.path) || (req.method === 'GET' && /^\/posters\/[^/]+$/i.test(req.path))) return next();
+    if (live || process.env.INSTANT_PLAY_PUBLIC === 'on' || /^\/admin(\/|$)/i.test(req.path) || (req.method === 'GET' && /^\/posters\/[^/]+$/i.test(req.path))) return next();
     if (!req.headers.authorization) return refuse(res, 401, 'SIGN_IN', 'Please sign in to continue.');
     return verifyToken(req, res, () => requirePlayer(req, res, async () => {
       try {
@@ -244,7 +256,7 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
     return { realMoney: REAL_MONEY, cfg: pub, order, sponsors, posters: [...L.map(x => poster(x.f)), ...W].filter(f => cfg.sports[f.sport]), typical: typical(L), recent, me };
   }));
   app.get(base + '/leaderboard', maybe, json(async req => hideIds(await board({ mode: String(req.query.mode), per: String(req.query.per), sport: String(req.query.sport) }), String(req.user?.id || ''))));
-  app.get(base + '/posters/:id', async (req, res) => { try { const p = await Poster.findById(String(req.params.id)).lean(); if (!p || (process.env.INSTANT_PLAY_PUBLIC !== 'on' && (!p.v || String(req.query.v || '') !== p.v))) return res.sendStatus(404); res.set({ 'Content-Type': p.type, 'Cache-Control': 'public, max-age=86400', 'X-Content-Type-Options': 'nosniff' }); return res.send(Buffer.from(p.body.buffer || p.body)); } catch (e) { return res.sendStatus(500); } });
+  app.get(base + '/posters/:id', async (req, res) => { try { const p = await Poster.findById(String(req.params.id)).lean(); if (!p || (!live && process.env.INSTANT_PLAY_PUBLIC !== 'on' && (!p.v || String(req.query.v || '') !== p.v))) return res.sendStatus(404); res.set({ 'Content-Type': p.type, 'Cache-Control': 'public, max-age=86400', 'X-Content-Type-Options': 'nosniff' }); return res.send(Buffer.from(p.body.buffer || p.body)); } catch (e) { return res.sendStatus(500); } });
   app.post(base + '/offer', ...play, json(async req => {
     const { cfg } = await config(), sport = String(req.body?.sport || ''); checkOpen(cfg, sport); const me = await playerFor(req), { max, repeat } = await holdChecked(me, sport, cut(req.body?.posterId, 60) || null, 'free', cfg);
     return { pct: cfg.pct, fee: cfg.fee, prize: cfg.prize, reward: { win: cfg.win, play: cfg.play }, repeat, ...(cfg.showTarget ? { target: R.targetAt(max, cfg.pct) } : {}) };
@@ -327,6 +339,6 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
     const e = await Challenge.findById(String(req.params.id)).lean(); if (!e) throw err(404, 'NO_ENTRY', 'That challenge could not be found.'); if (e.status === 'void') return { ok: true };
     await Challenge.updateOne({ _id: e._id }, { $set: { status: 'void', coins: 0 } }); await freeSlot(e.playerId, e._id); note('owner', `Challenge canceled${e.fee ? `. The simulated $${e.fee} entry was returned` : ''}`, boss(req), e._id); return { ok: true };
   }));
-  console.log('FM INSTANT PLAY is on' + (box === 'instantplaytest_' ? ' for private testing' : '') + '. Real money: off, with no payment code.');
+  console.log('FM INSTANT PLAY is on' + (box === 'instantplaytest_' ? ' for private testing' : live ? ' for the public' : '') + '. Real money: off, with no payment code.');
   return { Fight, Player, Challenge, Config, Log, vault, fightsNow };
 };
