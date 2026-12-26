@@ -1,8 +1,9 @@
 'use strict';
+const { asyncRoute } = require('./database-recovery');
 // Read-only, authenticated snapshot. Never mutate core business records.
 function registerOperationsSnapshot({app,mongoose,verifyAdminToken}) {
   const names = ['Match','User','Affiliate','Score','AdminIncident'];
-  app.get('/api/admin/operations-snapshot',verifyAdminToken,async(_req,res)=>{
+  app.get('/api/admin/operations-snapshot',verifyAdminToken,asyncRoute(async(_req,res)=>{
     const checkedAt=new Date().toISOString();
     const databaseConnected=mongoose.connection.readyState===1;
     const checks=await Promise.all(names.map(async name=>{
@@ -20,6 +21,6 @@ function registerOperationsSnapshot({app,mongoose,verifyAdminToken}) {
         payments:'not-implemented',payouts:'not-implemented',affiliates:'model-count-only',
         users:'model-count-only',notifications:'not-implemented',email:'not-implemented'},
       note:'Counts establish connectivity only. They do not establish business correctness.'});
-  });
+  }));
 }
 module.exports={registerOperationsSnapshot};

@@ -1,3 +1,4 @@
+const { asyncRoute } = require('./database-recovery');
 const webpush = require('web-push');
 
 function registerPlayerPushRoutes({ app, mongoose, verifyToken, User }) {
@@ -23,12 +24,12 @@ function registerPlayerPushRoutes({ app, mongoose, verifyToken, User }) {
     res.json({ ok: true, configured, publicKey });
   });
 
-  app.get('/api/player/push/status', verifyToken, async (req, res) => {
+  app.get('/api/player/push/status', verifyToken, asyncRoute(async (req, res) => {
     const count = await PlayerPushSubscription.countDocuments({ userId: userId(req) });
     res.json({ ok: true, configured, subscribed: count > 0, deviceCount: count });
-  });
+  }));
 
-  app.post('/api/player/push/subscribe', verifyToken, async (req, res) => {
+  app.post('/api/player/push/subscribe', verifyToken, asyncRoute(async (req, res) => {
     if (!configured) return res.status(503).json({ ok: false, message: 'Browser alerts are not configured yet.' });
     const { subscription } = req.body || {};
     if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
@@ -44,24 +45,24 @@ function registerPlayerPushRoutes({ app, mongoose, verifyToken, User }) {
     );
     await User.updateOne({ _id: userId(req) }, { $set: { isNotificationsEnabled: true } });
     res.json({ ok: true, subscribed: true });
-  });
+  }));
 
-  app.post('/api/player/push/unsubscribe', verifyToken, async (req, res) => {
+  app.post('/api/player/push/unsubscribe', verifyToken, asyncRoute(async (req, res) => {
     const endpoint = String(req.body?.endpoint || '');
     if (endpoint) await PlayerPushSubscription.deleteOne({ userId: userId(req), endpoint });
     const remaining = await PlayerPushSubscription.countDocuments({ userId: userId(req) });
     if (!remaining) await User.updateOne({ _id: userId(req) }, { $set: { isNotificationsEnabled: false } });
     res.json({ ok: true, subscribed: remaining > 0, deviceCount: remaining });
-  });
+  }));
 
-  app.post('/api/player/push/test', verifyToken, async (req, res) => {
+  app.post('/api/player/push/test', verifyToken, asyncRoute(async (req, res) => {
     const result = await sendPlayerPush(userId(req), {
       title: 'Fantasy MMAdness alerts are on',
       body: 'Your browser is connected. Fight and account alerts can reach this device.',
       url: '/',
     });
     res.json({ ok: result.sent > 0, ...result });
-  });
+  }));
 
   async function sendPlayerPush(targetUserId, { title, body, url = '/' }) {
     if (!configured) return { sent: 0, failed: 0, skipped: true };

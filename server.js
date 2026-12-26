@@ -50,6 +50,8 @@ const { promisify } = require('util');
 const axios = require('axios');
 const fetch = require('node-fetch');
 const xml2js = require('xml2js');
+const databaseRecovery = require('./database-recovery');
+const { asyncRoute, watched } = databaseRecovery;
 const { registerSwarmPhase2Routes } = require('./swarm-phase2');
 const { registerSeoPerformancePhase2Routes } = require('./seo-performance-phase2');
 const { registerFightDataQualityRoutes } = require('./fight-data-quality');
@@ -219,10 +221,12 @@ app.use((req, res, next) => {
 const MONGODB_URI = process.env.MONGODB_URI;
 const PORT = process.env.PORT || 3000;
 
-mongoose.connect(MONGODB_URI, {
+// A failed connection no longer ends the process; the next request tries again (see database-recovery.js).
+const database = databaseRecovery.createDatabase(mongoose, MONGODB_URI, {
   useNewUrlParser: true,
   useUnifiedTopology: true,
 });
+database.open();
 
 // --------------------------------------------------------------------------
 // REPLICA SET DETECTION
@@ -310,6 +314,14 @@ mongoose.connection.once('open', () => { detectDatabaseCapability(); });
 // Middleware
 app.use(bodyParser.urlencoded({ extended: false, limit: URLENCODED_BODY_LIMIT }));
 app.use(bodyParser.json({ limit: JSON_BODY_LIMIT }));
+
+// Requests make sure the database connection is alive here, before any handler has started.
+app.use(databaseRecovery.handleUnexpected());
+app.use(database.gate({ skip: [
+  '/api/health/db', '/api/health/email', // report the outage themselves
+  '/api/public/coin-products', '/api/public/fm-plus-plans', '/api/public/features', // no database needed
+  '/api/public/fight-news-calendar', // answers from its own cache when it can
+] }));
 
 // Session lifetime. 1h was far too short for a fight-night app: a player who
 // signed in early got 401s the moment they tried to enter a fight later, right
@@ -3500,7 +3512,7 @@ app.post(
     { name: 'fighterBImage' },
     { name: 'promotionBackground' }
   ]),
-  async (req, res) => {
+  asyncRoute(async (req, res) => {
     // Declared out here because the shadow-template linkage below runs OUTSIDE
     // the try block and still needs the pinned promoter id.
     let effectiveAffiliateId = null;
@@ -3984,7 +3996,7 @@ const nonRegisteredUserMailPromises = nonRegisteredUsers.map(user => {
     code: isValidationError ? 'INVALID_FIGHT_DATA' : 'PUBLISH_FAILED',
   });
 }
-}
+})
 );
 app.post(
   '/editMatch',
@@ -4869,7 +4881,7 @@ app.put('/update-profile-url', verifyAdminToken, async (req, res) => {
 });
 // SECURITY: authenticated, and bound to the signed-in account. The email used
 // to come from the request body, so a spoofed device id could credit anyone.
-app.post('/admin/add-tokens-won', verifyToken, requireScope(TOKEN_SCOPES.PLAYER), async (req, res) => {
+app.post('/admin/add-tokens-won', verifyToken, requireScope(TOKEN_SCOPES.PLAYER), asyncRoute(async (req, res) => {
   const { deviceId } = req.body;
   // The session token carries { id, scope } and NO email, so req.user.email was
   // always undefined and this fell through to req.body.email every time — any
@@ -5071,7 +5083,7 @@ app.post('/admin/add-tokens-won', verifyToken, requireScope(TOKEN_SCOPES.PLAYER)
     console.error(error);
     res.status(500).json({ message: 'An error occurred while adding tokens or creating the User.' });
   }
-});
+}));
 
 
 // SECURITY: authenticated, and the prize is validated against the server's own
@@ -5079,7 +5091,7 @@ app.post('/admin/add-tokens-won', verifyToken, requireScope(TOKEN_SCOPES.PLAYER)
 // claim the top value on every spin.
 const SPIN_WHEEL_PRIZES = Object.freeze([0, 1, 2, 3, 4, 5, 7, 10, 200]);
 
-app.post('/admin/add-tokens-won-spin-wheel', verifyToken, requireScope(TOKEN_SCOPES.PLAYER), async (req, res) => {
+app.post('/admin/add-tokens-won-spin-wheel', verifyToken, requireScope(TOKEN_SCOPES.PLAYER), asyncRoute(async (req, res) => {
   const { deviceId } = req.body;
   // NOTE: email comes from the body here, but it is verified against the token's
   // own account a few lines below (see the tokenUser check) before any coins are
@@ -5296,7 +5308,7 @@ app.post('/admin/add-tokens-won-spin-wheel', verifyToken, requireScope(TOKEN_SCO
     console.error(error);
     res.status(500).json({ message: 'An error occurred while adding tokens or creating the User.' });
   }
-});
+}));
 
 
 app.post('/admin/add-user', verifyAdminToken, async (req, res) => {
@@ -5763,7 +5775,7 @@ app.post('/api/authorize-net/transaction', submitLimiter, async (req, res) => {
 });
 
 // Google Login API
-app.post('/google-login', loginLimiter, async (req, res) => {
+app.post('/google-login', loginLimiter, asyncRoute(async (req, res) => {
   const { token } = req.body;
 
   try {
@@ -5949,7 +5961,7 @@ const notification = new Notification({
 
     res.status(500).json({ message: 'Internal server error' });
   }
-});
+}));
 
 
 
@@ -7510,7 +7522,7 @@ app.post('/resend-verification', submitLimiter, async (req, res) => {
   }
 });
 
-app.get('/verify-email', async (req, res) => {
+app.get('/verify-email', asyncRoute(async (req, res) => {
   const { token } = req.query;
   const frontendOrigin = String(process.env.FRONTEND_URL || process.env.APP_URL || 'https://www.fantasymmadness.com').replace(/\/$/, '');
 
@@ -7532,7 +7544,7 @@ app.get('/verify-email', async (req, res) => {
   sendAdminPush({ title: 'New verified player', body: `${user.firstName} verified their email.`, url: '/administration/RegisteredUsers' }).catch(() => null);
 
   return res.redirect(`${frontendOrigin}/auth?mode=login&role=player&verified=1`);
-});
+}));
 
 
 
@@ -7677,7 +7689,7 @@ app.post('/upload-avatar', verifyToken, upload.single('image'), async (req, res)
 
 
 
-app.post('/user/:email/subscribe', verifyToken, async (req, res) => {
+app.post('/user/:email/subscribe', verifyToken, asyncRoute(async (req, res) => {
   // Bound to the signed-in account so one user cannot alter another's subscription.
   {
     const caller = await User.findById(String(req.user?.id || req.user?._id || '')).select('email').lean();
@@ -7738,7 +7750,7 @@ app.post('/user/:email/subscribe', verifyToken, async (req, res) => {
     console.error('Error updating subscription:', error);
     res.status(500).send('Internal server error');
   }
-});
+}));
 
 
 // Job to reset the current plan to "None" after the free plan expires
@@ -7746,7 +7758,7 @@ const cron = require('node-cron');
 
 
 // Job to reset the current plan to "None" after the free plan expires
-cron.schedule('0 0 * * *', async () => { // Runs daily at midnight
+cron.schedule('0 0 * * *', watched('Free plan reset', async () => { // Runs daily at midnight
   const users = await User.find({
     currentPlan: 'Free',
     freePlanExpiryDate: { $lte: new Date() }
@@ -7758,7 +7770,7 @@ cron.schedule('0 0 * * *', async () => { // Runs daily at midnight
   }
 
   console.log('Expired free plans have been reset to "None"');
-});
+}));
 
 
 
@@ -8454,12 +8466,12 @@ async function resolveAuthorizeNetClientConfig() {
   return config;
 }
 
-app.get('/api/checkout/accept-js-config', async (req, res) => {
+app.get('/api/checkout/accept-js-config', asyncRoute(async (req, res) => {
   res.set('Cache-Control', 'no-store');
   const config = await resolveAuthorizeNetClientConfig();
   if (!config.ok) return res.status(503).json({ ok: false, code: 'AUTHORIZE_NET_NOT_CONFIGURED', message: 'Secure card entry is awaiting merchant gateway configuration.' });
   return res.json(config);
-});
+}));
 
 function verifyAuthorizeNetWebhookSignature(rawBody, signatureHeader) {
 
@@ -8807,7 +8819,7 @@ app.get('/api/public/fm-plus-plans', (_req, res) => {
   });
 });
 
-app.post('/api/checkout/coin-orders', optionalVerifyToken, async (req, res) => {
+app.post('/api/checkout/coin-orders', optionalVerifyToken, asyncRoute(async (req, res) => {
   try {
     // TEST ACCOUNTS MUST NEVER REACH A LIVE PAYMENT PAGE.
     // The gateway runs in production, so a tester tapping "buy coins" would be
@@ -8946,9 +8958,9 @@ app.post('/api/checkout/coin-orders', optionalVerifyToken, async (req, res) => {
     console.error('[coin-checkout] Create order failed:', error);
     return res.status(error.status || 500).json({ ok: false, message: error.message || 'Unable to create coin checkout.' });
   }
-});
+}));
 
-app.post('/api/checkout/fm-plus-orders', optionalVerifyToken, async (req, res) => {
+app.post('/api/checkout/fm-plus-orders', optionalVerifyToken, asyncRoute(async (req, res) => {
   try {
     const purchaseBlock = await blockPurchaseOutsidePaidStates(req);
     if (purchaseBlock) return res.status(403).json(purchaseBlock);
@@ -9053,7 +9065,7 @@ app.post('/api/checkout/fm-plus-orders', optionalVerifyToken, async (req, res) =
     console.error('[fm-plus-checkout] Create order failed:', error);
     return res.status(error.status || 500).json({ ok: false, message: error.message || 'Unable to create FM+ checkout.' });
   }
-});
+}));
 
 app.get('/api/checkout/orders/:orderNumber/status', async (req, res) => {
   try {
@@ -9742,7 +9754,7 @@ app.post('/api/admin/users/:userId/promote-affiliate', verifyAdminToken, async (
 
 
 
-app.post('/affiliate-google-login', loginLimiter, async (req, res) => {
+app.post('/affiliate-google-login', loginLimiter, asyncRoute(async (req, res) => {
   const { token } = req.body;
 
   try {
@@ -9932,7 +9944,7 @@ const notification = new Notification({
 
     res.status(500).json({ message: 'Internal server error' });
   }
-});
+}));
 
 
 
@@ -12378,10 +12390,10 @@ app.post('/youtubeVideos', verifyAdminToken, async (req, res) => {
 });
 
 // Get Matches API
-app.get('/youtubeVideos', async (req, res) => {
+app.get('/youtubeVideos', asyncRoute(async (req, res) => {
   const match = await YoutubeVideos.find().sort({ _id: -1 }).limit(500).lean();
   res.send(match);
-});
+}));
 
 
 app.post('/addShadow', verifyAdminToken, upload.fields([
@@ -14961,7 +14973,7 @@ app.get('/api/messages/get', verifyAdminToken, async (req, res) => {
 });
 
 
-app.put('/api/messages/:id', verifyToken, async (req, res) => {
+app.put('/api/messages/:id', verifyToken, asyncRoute(async (req, res) => {
   // Only the sender may edit a message.
   {
     const existing = await Message.findById(req.params.id).select('senderId userId').lean().catch(() => null);
@@ -14996,7 +15008,7 @@ app.put('/api/messages/:id', verifyToken, async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: 'Failed to update message' });
   }
-});
+}));
 
 app.delete('/api/message-to-del/:id', verifyAdminToken, async (req, res) => {
   try {
@@ -24108,7 +24120,7 @@ app.get('/api/cron/challenges/expire', verifyCronSecret, async (req, res) => {
 
 // Readiness probe. Answers the one question that decides whether money paths
 // work at all, without needing shell access to the database.
-app.get('/api/health/db', async (_req, res) => {
+app.get('/api/health/db', asyncRoute(async (_req, res) => {
   await ensureDatabaseCapability();
   const ready = databaseCapability.transactionsSupported;
   return res.status(ready ? 200 : 503).json({
@@ -24120,7 +24132,7 @@ app.get('/api/health/db', async (_req, res) => {
       ? 'Database supports transactions. Money paths are safe to use.'
       : 'Database does NOT support transactions. Paid entries, refunds and settlement will fail. Make MongoDB a replica set.',
   });
-});
+}));
 
 // Lets the app decide between the live feature and the waitlist card without
 // shipping a second build.

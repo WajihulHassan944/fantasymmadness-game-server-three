@@ -1,4 +1,5 @@
 'use strict';
+const { asyncRoute } = require('./database-recovery');
 
 const clampNumber = (value, min, max, fallback = 0) => {
   const parsed = Number(value);
@@ -176,21 +177,21 @@ module.exports = function registerFullCardPromoter({
     } catch (error) { return res.status(500).json({ ok: false, message: 'Could not create invitation.' }); }
   });
 
-  app.get('/api/admin/full-card-promoter-invites', verifyAdminToken, async (_req, res) => {
+  app.get('/api/admin/full-card-promoter-invites', verifyAdminToken, asyncRoute(async (_req, res) => {
     const rows = await PromoterInvite.find().select('+tokenHash').populate('affiliateId', 'firstName lastName playerName email').sort({ createdAt: -1 }).limit(200).lean();
     return res.json({ ok: true, invitations: rows.map(({ tokenHash, ...row }) => row) });
-  });
-  app.patch('/api/admin/full-card-promoter-invites/:id/revoke', verifyAdminToken, async (req, res) => {
+  }));
+  app.patch('/api/admin/full-card-promoter-invites/:id/revoke', verifyAdminToken, asyncRoute(async (req, res) => {
     const row = await PromoterInvite.findByIdAndUpdate(req.params.id, { $set: { revokedAt: new Date() } }, { new: true }).lean();
     return row ? res.json({ ok: true }) : res.status(404).json({ ok: false, message: 'Invitation not found.' });
-  });
+  }));
 
-  app.get('/api/full-card-promoter-invites/:token', async (req, res) => {
+  app.get('/api/full-card-promoter-invites/:token', asyncRoute(async (req, res) => {
     const row = await PromoterInvite.findOne({ tokenHash: hashToken(crypto, req.params.token) }).select('+tokenHash').populate('affiliateId', 'firstName lastName playerName').lean();
     const active = Boolean(row && !row.revokedAt && !row.acceptedAt && new Date(row.expiresAt) > new Date());
     return active ? res.json({ ok: true, expiresAt: row.expiresAt, promoterName: row.affiliateId?.playerName || row.affiliateId?.firstName || 'Affiliate' }) : res.status(410).json({ ok: false, message: 'This invitation is expired, revoked, or already used.' });
-  });
-  app.post('/api/full-card-promoter-invites/:token/accept', verifyToken, requireScope(affiliateScope), async (req, res) => {
+  }));
+  app.post('/api/full-card-promoter-invites/:token/accept', verifyToken, requireScope(affiliateScope), asyncRoute(async (req, res) => {
     const affiliateId = affiliateIdFrom(req);
     const now = new Date();
     const row = await PromoterInvite.findOne({ tokenHash: hashToken(crypto, req.params.token), affiliateId, revokedAt: null, expiresAt: { $gt: now } }).lean();
@@ -205,13 +206,13 @@ module.exports = function registerFullCardPromoter({
     } });
     if (!row.acceptedAt) await PromoterInvite.updateOne({ _id: row._id, acceptedAt: null }, { $set: { acceptedAt: now } });
     return res.json({ ok: true, message: 'Promoter access is active.' });
-  });
+  }));
 
   // Promoter card management.
-  app.get('/api/affiliates/me/full-cards', ...promoterAuth, async (req, res) => {
+  app.get('/api/affiliates/me/full-cards', ...promoterAuth, asyncRoute(async (req, res) => {
     const cards = await FullCard.find({ affiliateId: req.promoter._id }).sort({ eventDate: -1, createdAt: -1 }).lean();
     return res.json({ ok: true, permission: { role: req.promoter.promoterRole, canOfferFullCardPrize: req.promoter.canOfferFullCardPrize }, cards: cards.map((card) => ({ ...cardPayload(card), analytics: card.analytics })) });
-  });
+  }));
   app.post('/api/affiliates/me/full-cards', ...promoterAuth, async (req, res) => {
     try {
       const eventName = clean(req.body?.eventName, 140);
@@ -228,11 +229,11 @@ module.exports = function registerFullCardPromoter({
       return res.status(201).json({ ok: true, card: cardPayload(card) });
     } catch (error) { return res.status(500).json({ ok: false, message: 'Could not create the Full Card.' }); }
   });
-  app.get('/api/affiliates/me/full-cards/:cardId', ...promoterAuth, async (req, res) => {
+  app.get('/api/affiliates/me/full-cards/:cardId', ...promoterAuth, asyncRoute(async (req, res) => {
     const card = await FullCard.findOne({ _id: req.params.cardId, affiliateId: req.promoter._id }).lean();
     return card ? res.json({ ok: true, card: cardPayload(card) }) : res.status(404).json({ ok: false, message: 'Full Card not found.' });
-  });
-  app.put('/api/affiliates/me/full-cards/:cardId', ...promoterAuth, async (req, res) => {
+  }));
+  app.put('/api/affiliates/me/full-cards/:cardId', ...promoterAuth, asyncRoute(async (req, res) => {
     const card = await FullCard.findOne({ _id: req.params.cardId, affiliateId: req.promoter._id });
     if (!card) return res.status(404).json({ ok: false, message: 'Full Card not found.' });
     if (card.lockedAt) return res.status(409).json({ ok: false, message: 'This card is locked. Request an administrator change.', code: 'CARD_LOCKED' });
@@ -242,7 +243,7 @@ module.exports = function registerFullCardPromoter({
     if (req.body?.fullCardPrize !== undefined && req.promoter.canOfferFullCardPrize) card.fullCardPrize = clampNumber(req.body.fullCardPrize, 0, 100000000, 0);
     await card.save();
     return res.json({ ok: true, card: cardPayload(card.toObject()) });
-  });
+  }));
 
   const materializeBouts = async (card) => {
     for (const bout of card.bouts) {
@@ -279,7 +280,7 @@ module.exports = function registerFullCardPromoter({
       bout.fightId = fight._id;
     }
   };
-  app.post('/api/affiliates/me/full-cards/:cardId/publish', ...promoterAuth, async (req, res) => {
+  app.post('/api/affiliates/me/full-cards/:cardId/publish', ...promoterAuth, asyncRoute(async (req, res) => {
     const card = await FullCard.findOne({ _id: req.params.cardId, affiliateId: req.promoter._id });
     if (!card) return res.status(404).json({ ok: false, message: 'Full Card not found.' });
     if (card.bouts.length < 1) return res.status(422).json({ ok: false, message: 'Add at least one complete fight before publishing.' });
@@ -287,14 +288,14 @@ module.exports = function registerFullCardPromoter({
     card.status = 'UPCOMING'; card.publishedAt = card.publishedAt || new Date(); await card.save();
     clearPublicResponseCache?.();
     return res.json({ ok: true, card: cardPayload(card.toObject()) });
-  });
-  app.post('/api/affiliates/me/full-cards/:cardId/lock', ...promoterAuth, async (req, res) => {
+  }));
+  app.post('/api/affiliates/me/full-cards/:cardId/lock', ...promoterAuth, asyncRoute(async (req, res) => {
     const card = await FullCard.findOneAndUpdate({ _id: req.params.cardId, affiliateId: req.promoter._id, lockedAt: null }, { $set: { lockedAt: new Date() } }, { new: true }).lean();
     return card ? res.json({ ok: true, card: cardPayload(card) }) : res.status(409).json({ ok: false, message: 'Card not found or already locked.' });
-  });
+  }));
 
   // Public event, progress and aggregate leaderboard.
-  app.get('/api/full-cards/:slug/:promoterCode', async (req, res, next) => {
+  app.get('/api/full-cards/:slug/:promoterCode', asyncRoute(async (req, res, next) => {
     // This route precedes /:cardId/leaderboard and /:cardId/progress.
     // Those paths have the same shape, so let them reach their own handlers.
     if (!/^[a-f0-9]{10}$/i.test(req.params.promoterCode)) return next();
@@ -305,12 +306,12 @@ module.exports = function registerFullCardPromoter({
     const seen = (card.analytics.visitorHashes || []).includes(visitor);
     await FullCard.updateOne({ _id: card._id }, { $inc: { 'analytics.pageViews': 1, ...(seen ? {} : { 'analytics.uniqueVisitors': 1 }) }, ...(seen ? {} : { $addToSet: { 'analytics.visitorHashes': visitor } }) });
     return res.json({ ok: true, card: cardPayload(card.toObject(), promoter) });
-  });
-  app.post('/api/full-cards/:cardId/track', async (req, res) => {
+  }));
+  app.post('/api/full-cards/:cardId/track', asyncRoute(async (req, res) => {
     const field = req.body?.type === 'qr' ? 'analytics.qrScans' : 'analytics.shareClicks';
     await FullCard.updateOne({ _id: req.params.cardId }, { $inc: { [field]: 1 } });
     return res.json({ ok: true });
-  });
+  }));
 
   const buildLeaderboard = async (card) => {
     const activeBouts = card.bouts.filter((b) => b.fightId && !['CANCELLED', 'REMOVED'].includes(b.status));
@@ -334,33 +335,33 @@ module.exports = function registerFullCardPromoter({
     const byId = new Map(users.map((u) => [String(u._id), u]));
     return ranked.map((row, index) => ({ ...row, rank: index + 1, name: byId.get(row.userId)?.playerName || byId.get(row.userId)?.firstName || 'Player', profileUrl: byId.get(row.userId)?.profileUrl || '' }));
   };
-  app.get('/api/full-cards/:cardId/leaderboard', async (req, res) => {
+  app.get('/api/full-cards/:cardId/leaderboard', asyncRoute(async (req, res) => {
     const card = await FullCard.findById(req.params.cardId).lean();
     if (!card || !['UPCOMING', 'LIVE', 'COMPLETED'].includes(card.status)) return res.status(404).json({ ok: false, message: 'Full Card not found.' });
     const leaderboard = await buildLeaderboard(card);
     return res.json({ ok: true, leaderboard: leaderboard.slice(0, 100), fights: card.bouts.filter((b) => !['CANCELLED', 'REMOVED'].includes(b.status)).length });
-  });
-  app.get('/api/full-cards/:cardId/progress', verifyToken, requireScope(playerScope), async (req, res) => {
+  }));
+  app.get('/api/full-cards/:cardId/progress', verifyToken, requireScope(playerScope), asyncRoute(async (req, res) => {
     const card = await FullCard.findById(req.params.cardId).lean();
     if (!card) return res.status(404).json({ ok: false, message: 'Full Card not found.' });
     const fightIds = card.bouts.filter((b) => b.fightId && !['CANCELLED', 'REMOVED'].includes(b.status)).map((b) => String(b.fightId));
     const completed = await Score.find({ playerId: String(req.user?.id || req.user?._id), matchId: { $in: fightIds }, refunded: { $ne: true } }).distinct('matchId');
     return res.json({ ok: true, predicted: completed.length, total: fightIds.length, percent: fightIds.length ? Math.round(completed.length / fightIds.length * 100) : 0, nextFightId: fightIds.find((id) => !completed.map(String).includes(id)) || null, lockedIn: Boolean(fightIds.length && completed.length === fightIds.length) });
-  });
+  }));
 
   // Admin control center.
-  app.get('/api/admin/full-cards', verifyAdminToken, async (req, res) => {
+  app.get('/api/admin/full-cards', verifyAdminToken, asyncRoute(async (req, res) => {
     const cards = await FullCard.find().populate('affiliateId', 'firstName lastName playerName email promoterRole').sort({ createdAt: -1 }).limit(300).lean();
     return res.json({ ok: true, cards: cards.map((card) => ({ ...cardPayload(card, card.affiliateId), analytics: card.analytics })) });
-  });
-  app.patch('/api/admin/full-cards/:cardId', verifyAdminToken, async (req, res) => {
+  }));
+  app.patch('/api/admin/full-cards/:cardId', verifyAdminToken, asyncRoute(async (req, res) => {
     const update = {};
     if (['DRAFT', 'UPCOMING', 'LIVE', 'COMPLETED', 'CANCELLED', 'UNPUBLISHED'].includes(req.body?.status)) update.status = req.body.status;
     if (typeof req.body?.locked === 'boolean') update.lockedAt = req.body.locked ? new Date() : null;
     if (req.body?.reason !== undefined) update.unpublishedReason = clean(req.body.reason, 300);
     const card = await FullCard.findByIdAndUpdate(req.params.cardId, { $set: update }, { new: true }).lean();
     return card ? res.json({ ok: true, card: cardPayload(card) }) : res.status(404).json({ ok: false, message: 'Full Card not found.' });
-  });
+  }));
 
   return { FullCard, PromoterInvite, helpers: { slugify, hashToken } };
 };

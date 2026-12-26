@@ -1,3 +1,4 @@
+const { asyncRoute } = require('./database-recovery');
 const crypto = require('crypto');
 const axios = require('axios');
 const cloudinary = require('cloudinary').v2;
@@ -93,7 +94,7 @@ function registerAffiliateSocialRoutes({ app, mongoose, Affiliate, Match, verify
     } catch { return res.status(500).json({ message: 'Could not start account connection.' }); }
   });
 
-  app.get('/api/affiliates/social/:platform/callback', safePlatform, async (req, res) => {
+  app.get('/api/affiliates/social/:platform/callback', safePlatform, asyncRoute(async (req, res) => {
     const provider = req.params.platform;
     const state = typeof req.query.state === 'string' ? req.query.state : '';
     if (!state || !configured(provider)) return res.status(400).send('Connection could not be verified.');
@@ -138,12 +139,12 @@ function registerAffiliateSocialRoutes({ app, mongoose, Affiliate, Match, verify
       console.error('Social OAuth failed:', provider, error.response?.status || error.message);
       return res.redirect(returnUrl(record.fightId, 'failed'));
     }
-  });
+  }));
 
-  app.delete('/api/affiliates/me/social/:platform', ...auth, safePlatform, async (req, res) => {
+  app.delete('/api/affiliates/me/social/:platform', ...auth, safePlatform, asyncRoute(async (req, res) => {
     await Account.deleteOne({ affiliateId: identity(req), provider: req.params.platform });
     return res.json({ ok: true });
-  });
+  }));
 
   app.post('/api/affiliates/me/social/:platform/publish', ...auth, safePlatform, async (req, res) => {
     const provider = req.params.platform;

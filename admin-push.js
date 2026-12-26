@@ -1,3 +1,4 @@
+const { asyncRoute } = require('./database-recovery');
 // Web Push alerts for the admin back office, installed as a home-screen app.
 // Isolated like swarm-phase2/fight-data-quality — existing signup flows and
 // admin emails stay untouched; this only adds a phone push alongside them.
@@ -35,7 +36,7 @@ function registerAdminPushRoutes({ app, mongoose, verifyAdminToken }) {
     res.json({ ok: true, publicKey: vapidPublicKey, configured });
   });
 
-  app.post('/api/admin/push/subscribe', verifyAdminToken, async (req, res) => {
+  app.post('/api/admin/push/subscribe', verifyAdminToken, asyncRoute(async (req, res) => {
     const { subscription } = req.body || {};
     if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
       return res.status(400).json({ ok: false, message: 'Invalid push subscription payload.' });
@@ -46,22 +47,22 @@ function registerAdminPushRoutes({ app, mongoose, verifyAdminToken }) {
       { upsert: true, new: true },
     );
     res.json({ ok: true });
-  });
+  }));
 
-  app.post('/api/admin/push/unsubscribe', verifyAdminToken, async (req, res) => {
+  app.post('/api/admin/push/unsubscribe', verifyAdminToken, asyncRoute(async (req, res) => {
     const { endpoint } = req.body || {};
     if (endpoint) await AdminPushSubscription.deleteOne({ endpoint });
     res.json({ ok: true });
-  });
+  }));
 
-  app.post('/api/admin/push/test', verifyAdminToken, async (req, res) => {
+  app.post('/api/admin/push/test', verifyAdminToken, asyncRoute(async (req, res) => {
     const result = await sendAdminPush({
       title: 'Fantasy MMAdness admin',
       body: 'Test alert — push notifications are working.',
       url: '/administration',
     });
     res.json({ ok: true, ...result });
-  });
+  }));
 
   async function sendAdminPush({ title, body, url = '/administration' }) {
     if (!configured) return { sent: 0, failed: 0, skipped: true };
