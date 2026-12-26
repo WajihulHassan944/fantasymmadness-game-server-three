@@ -6195,14 +6195,30 @@ app.post('/api/deduct-tokens', verifyToken, requireScope(TOKEN_SCOPES.PLAYER), a
 // Get registered users. Kept at the legacy /users path for compatibility,
 // but response payloads are sanitized so credentials, reset tokens, and card data
 // cannot be exposed to public clients.
+// The one name a public list may show for a player: the display name they chose,
+// or a neutral label. Real names, and display names that look like an email
+// address or phone number, are never published.
+function publicPlayerName(user, id) {
+  const chosen = String(user?.playerName || '').trim();
+  const looksPrivate = /@/.test(chosen) || chosen.replace(/\D/g, '').length >= 7;
+  return chosen && !looksPrivate ? chosen : `Player ${String(id || user?._id || '').slice(-6)}`;
+}
+
+// Existing screens read firstName + lastName, so those fields stay in the
+// response but carry the public name only.
+function publicNameFields(user, id) {
+  const name = publicPlayerName(user, id);
+  return { firstName: name, lastName: '', playerName: name };
+}
+
 // Display names only — what leaderboards need, nothing more.
 app.get('/api/public/user-directory', async (req, res) => {
   try {
     const users = await User.find({})
-      .select('_id firstName lastName playerName profileUrl')
+      .select('_id playerName profileUrl')
       .limit(parsePositiveInteger(req.query.limit, 500, 5000))
       .lean();
-    res.status(200).json(users);
+    res.status(200).json(users.map((user) => ({ _id: user._id, ...publicNameFields(user), profileUrl: user.profileUrl })));
   } catch (error) {
     res.status(500).json({ message: 'Could not load the directory.' });
   }
@@ -11557,6 +11573,29 @@ function buildLeaderboardDisplayName(user = {}, fallbackId = '') {
     `Player ${String(fallbackId).slice(-6)}`;
 }
 
+// The only player details a public leaderboard may send. This is a list of what is allowed, not of what is
+// removed, so a new account field can never appear here by accident. Real names, email, phone, address,
+// balances, plans and payment preferences must never be added.
+function toPublicLeaderboardRow(row = {}) {
+  const id = String(row._id || '');
+  const chosen = String(row.publicName || '').trim();
+  const looksPrivate = /@/.test(chosen) || chosen.replace(/\D/g, '').length >= 7;
+  const name = chosen && !looksPrivate ? chosen : `Player ${id.slice(-6)}`;
+  return {
+    _id: id,
+    displayName: name,
+    playerName: name,
+    name,
+    profileUrl: /^(https?:\/\/|\/|data:image\/)/i.test(String(row.profileUrl || '')) ? String(row.profileUrl) : '',
+    rank: row.rank,
+    globalRank: row.globalRank,
+    tierRank: row.tierRank,
+    skillTier: row.skillTier,
+    totalPoints: row.totalPoints,
+    points: row.points,
+  };
+}
+
 async function buildClassicLeaderboard({ limit = 10, tier = 'global' } = {}) {
   const resolvedLimit = parsePositiveInteger(limit, 10, 100);
 
@@ -11646,6 +11685,7 @@ async function buildClassicLeaderboard({ limit = 10, tier = 'global' } = {}) {
         _id: user._id || id,
         playerName: user.playerName || user.username || buildLeaderboardDisplayName(user, id),
         displayName: buildLeaderboardDisplayName(user, id),
+        publicName: user.playerName || user.username || '',
         totalPoints: 0,
         points: 0,
         matchesPlayed: 0,
@@ -11841,7 +11881,8 @@ async function buildClassicLeaderboard({ limit = 10, tier = 'global' } = {}) {
   const leaderboard = (requestedTier === 'global'
     ? rowsWithTiers
     : rowsWithTiers.filter((row) => row.skillTier === requestedTier))
-    .slice(0, resolvedLimit);
+    .slice(0, resolvedLimit)
+    .map(toPublicLeaderboardRow);
 
   return {
     leaderboard,
@@ -14684,8 +14725,7 @@ app.get('/api/referrals', async (req, res) => {
           _id: 0,
           referrer: {
             _id: "$referrerDetails._id",
-            firstName: "$referrerDetails.firstName",
-            lastName: "$referrerDetails.lastName"
+            playerName: "$referrerDetails.playerName"
           },
           referralsCount: 1
           // referredUsers deliberately omitted: a public leaderboard should not
@@ -14694,7 +14734,10 @@ app.get('/api/referrals', async (req, res) => {
       }
     ]);
 
-    res.status(200).json(leaderboard);
+    res.status(200).json(leaderboard.map((row) => ({
+      ...row,
+      referrer: { _id: row.referrer._id, ...publicNameFields(row.referrer) },
+    })));
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Failed to fetch leaderboard' });
@@ -22414,16 +22457,14 @@ app.get('/api/matches/:matchId/leaderboard', async (req, res) => {
     const active = rows.filter((r) => String(r.entryStatus || '').toLowerCase() !== 'refunded');
     const ids = active.map((r) => r.playerId).filter(Boolean);
     const users = await User.find({ _id: { $in: ids } })
-      .select('_id firstName lastName playerName profileUrl').lean();
+      .select('_id playerName profileUrl').lean();
     const byId = new Map(users.map((u) => [String(u._id), u]));
 
     const entries = active.map((row) => {
       const user = byId.get(String(row.playerId));
       return {
         userId: row.playerId,
-        firstName: user?.firstName || '',
-        lastName: user?.lastName || '',
-        playerName: user?.playerName || '',
+        ...publicNameFields(user, row.playerId),
         profileUrl: user?.profileUrl || '',
         totalPoints: scoreable
           ? calculateClassicPredictionPoints(row.predictions, oneStats, twoStats, category)
