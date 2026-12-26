@@ -103,7 +103,8 @@ test('the public leaderboard ranks opted-in scorecards separately and retains fr
   ];
   const query = (value) => ({ select() { return this; }, lean: async () => value });
   let handler;
-  vm.runInNewContext(source.slice(start, end), {
+  const names = source.slice(source.indexOf('function publicPlayerName('), source.indexOf("app.get('/api/public/user-directory'"));
+  vm.runInNewContext(names + source.slice(start, end), {
     app: { get(_path, callback) { handler = callback; } },
     Match: { findById: () => query({ optionalPrizeEntryFee: 6266, matchCategory: 'boxing', BoxingMatch: { fighterOneStats: [], fighterTwoStats: [] } }) },
     Score: { find: () => query(rows) },

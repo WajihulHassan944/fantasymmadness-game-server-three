@@ -13,7 +13,7 @@ const sha = t => crypto.createHash('sha256').update(t).digest('hex');
 const cut = (v, n) => String(v ?? '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, n);
 const dayKey = t => new Date(t).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
 
-module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyAdminToken, requirePlayer, checkPlayEligibility, rateLimit, User, Shadow, ProWrestlingMatch }) {
+module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyAdminToken, requirePlayer, checkPlayEligibility, rateLimit, User, Shadow, ProWrestlingMatch, testers = [] }) {
   /* The private preview of the fm-instant-play branch turns itself on, in test mode only. The live server needs its settings. */
   const preview = process.env.VERCEL_ENV === 'preview' && process.env.VERCEL_GIT_COMMIT_REF === 'fm-instant-play';
   if (process.env.INSTANT_PLAY_ENV !== 'on' && !(preview && !process.env.INSTANT_PLAY_ENV)) { console.log('FM INSTANT PLAY is off. It runs only where INSTANT_PLAY_ENV=on.'); return null; }
@@ -178,6 +178,24 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
     try { res.json(await fn(req, res)); } catch (e) { if (!e.status) console.error('Instant Play error:', e.message); res.status(e.status || 500).json({ code: e.code && e.status ? e.code : 'SERVER', message: e.status ? e.message : 'Something went wrong. Your challenge is saved, so please try again.', ...(e.extra || {}) }); }
   };
   const maybe = (req, res, next) => { const h = String(req.headers.authorization || ''); return h.length > 20 ? verifyToken(req, { sendStatus: () => next(), status: () => ({ json: () => next() }) }, next) : next(); };
+  /* PRIVATE UNTIL LAUNCH. Every address below needs a signed-in, verified account on the tester list: the owner's own
+     addresses plus INSTANT_PLAY_TESTERS (emails separated by commas). Only INSTANT_PLAY_PUBLIC=on, set after the owner
+     approves the launch, opens it to customers. The owner pages keep their administrator sign-in.
+     Pictures cannot send a sign-in, so an uploaded poster opens only with the private code (v) in the address a tester receives. */
+  const allowed = new Set([...testers, ...String(process.env.INSTANT_PLAY_TESTERS || '').split(/[\s,;]+/)].map(x => String(x || '').trim().toLowerCase()).filter(Boolean));
+  const refuse = (res, status, code, message) => res.status(status).set({ 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' }).json({ code, message });
+  const testersOnly = (req, res, next) => {
+    if (process.env.INSTANT_PLAY_PUBLIC === 'on' || /^\/admin(\/|$)/i.test(req.path) || (req.method === 'GET' && /^\/posters\/[^/]+$/i.test(req.path))) return next();
+    if (!req.headers.authorization) return refuse(res, 401, 'SIGN_IN', 'Please sign in to continue.');
+    return verifyToken(req, res, () => requirePlayer(req, res, async () => {
+      try {
+        const id = String(req.user?.id || req.user?._id || ''), user = mongoose.isValidObjectId(id) ? await User.findById(id).select('email verified').lean() : null;
+        if (user?.verified === true && allowed.has(String(user.email || '').trim().toLowerCase())) return next();
+        return refuse(res, 403, 'TESTERS_ONLY', 'FM INSTANT PLAY is in private testing and is not open yet.');
+      } catch (e) { console.error('Instant Play tester check failed:', e.message); return refuse(res, 503, 'SERVER', 'Something went wrong. Please try again.'); }
+    }));
+  };
+  app.use(base, testersOnly);
   const play = [rateLimit({ windowMs: 60000, max: Number(process.env.INSTANT_PLAY_RATE || 60), keyPrefix: 'ip-play', keyBy: 'caller' }), verifyToken, requirePlayer];
   app.get(base + '/state', maybe, json(async req => {
     const { cfg, order, sponsors } = await config(), L = await fightsNow('', cfg.pct), pub = clone(cfg); delete pub.staff; delete pub.restAfter;
@@ -186,7 +204,7 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
     return { realMoney: REAL_MONEY, cfg: pub, order, sponsors, posters: L.filter(x => cfg.sports[x.f.sport]).map(x => poster(x.f)), typical: typical(L), recent, me };
   }));
   app.get(base + '/leaderboard', maybe, json(async req => hideIds(await board({ mode: String(req.query.mode), per: String(req.query.per), sport: String(req.query.sport) }), String(req.user?.id || ''))));
-  app.get(base + '/posters/:id', async (req, res) => { try { const p = await Poster.findById(String(req.params.id)).lean(); if (!p) return res.sendStatus(404); res.set({ 'Content-Type': p.type, 'Cache-Control': 'public, max-age=86400', 'X-Content-Type-Options': 'nosniff' }); return res.send(Buffer.from(p.body.buffer || p.body)); } catch (e) { return res.sendStatus(500); } });
+  app.get(base + '/posters/:id', async (req, res) => { try { const p = await Poster.findById(String(req.params.id)).lean(); if (!p || (process.env.INSTANT_PLAY_PUBLIC !== 'on' && (!p.v || String(req.query.v || '') !== p.v))) return res.sendStatus(404); res.set({ 'Content-Type': p.type, 'Cache-Control': 'public, max-age=86400', 'X-Content-Type-Options': 'nosniff' }); return res.send(Buffer.from(p.body.buffer || p.body)); } catch (e) { return res.sendStatus(500); } });
   app.post(base + '/offer', ...play, json(async req => {
     const { cfg } = await config(), sport = String(req.body?.sport || ''); checkOpen(cfg, sport); const me = await playerFor(req), { max, repeat } = await hold(me, sport, cut(req.body?.posterId, 60) || null, 'free', cfg);
     return { pct: cfg.pct, fee: cfg.fee, prize: cfg.prize, reward: { win: cfg.win, play: cfg.play }, repeat, ...(cfg.showTarget ? { target: R.targetAt(max, cfg.pct) } : {}) };
