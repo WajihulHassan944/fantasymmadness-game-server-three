@@ -1,6 +1,6 @@
 'use strict';
 /* The past fights the owner verified for private testing: registry record id, and a one-way fingerprint of the checked scores.
-   A record that is not listed here, or whose scores no longer match its fingerprint, is never imported. No scores are kept in this file. */
+   These stay playable while their scores match. Any other fight has to be finalized in the registry first. No scores are kept in this file. */
 module.exports = {
   '66ee19d922a1cfee02c10738': '3894231a55cf1c6b44d51e76',
   '66f1ecddb3b5b00399f591a0': '32624b15848c2329d7406d55',

@@ -4,7 +4,7 @@
    - There is no payment code here. The $5 entry is pretend money, and REAL_MONEY cannot be switched on by a setting.
    - The fight, its maximum and its target are chosen and kept here. A customer receives them only after the card is locked. */
 const crypto = require('crypto');
-const R = require('./rules'), makeVault = require('./vault'), { fromRegistry } = require('./registry'), VERIFIED = require('./verified');
+const R = require('./rules'), makeVault = require('./vault'), { fromRegistry, listing, finalized, named } = require('./registry'), VERIFIED = require('./verified');
 const REAL_MONEY = false, SIM_START = 50;
 const DEFAULTS = Object.freeze({ open: true, freeOn: true, paidOn: true, sports: { boxing: true, mma: true, kickboxing: true, bareknuckle: true, wrestling: true }, pct: 60, showTarget: false, win: 500, play: 50, fee: 5, prize: null, max: 20, minFree: 0, restAfter: 0, staff: '', rev: 4 });
 const err = (status, code, message, extra) => Object.assign(new Error(message), { status, code, extra });
@@ -23,7 +23,7 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
   const key = process.env.INSTANT_PLAY_KEY || (box === 'instantplaytest_' && process.env.JWT_SECRET ? crypto.createHmac('sha256', process.env.JWT_SECRET).update('fm-instant-play-test').digest('hex') : '');
   const vault = makeVault(key), Mixed = mongoose.Schema.Types.Mixed, opt = { versionKey: false, minimize: false };
   const mk = (name, shape, index = []) => { const s = new mongoose.Schema({ _id: String, ...shape }, { ...opt, collection: box + name.toLowerCase() }); index.forEach(i => s.index(i)); return mongoose.models['InstantPlay' + name] || mongoose.model('InstantPlay' + name, s); };
-  const Fight = mk('Fights', { src: String, sport: String, a: String, b: String, date: String, venue: String, rounds: Number, on: Boolean, status: String, ver: Boolean, sample: Boolean, video: String, vurl: String, style: Number, image: String, regImage: String, broken: Boolean, feat: Boolean, women: Boolean, look: Mixed, moves: Mixed, ia: String, ib: String, enc: String, version: Number, uses: { type: Number, default: 0 }, at: Number }, [{ sport: 1, status: 1 }]);
+  const Fight = mk('Fights', { src: String, sport: String, a: String, b: String, date: String, venue: String, rounds: Number, on: Boolean, status: String, ver: Boolean, sample: Boolean, video: String, vurl: String, style: Number, image: String, regImage: String, broken: Boolean, feat: Boolean, women: Boolean, look: Mixed, moves: Mixed, ia: String, ib: String, enc: String, version: Number, regHash: String, regOk: Boolean, uses: { type: Number, default: 0 }, at: Number }, [{ sport: 1, status: 1 }]);
   const Player = mk('Players', { who: String, held: { type: Mixed, default: {} }, topups: { type: Number, default: 0 } });
   const Challenge = mk('Challenges', { playerId: String, who: String, sport: String, rounds: Number, mode: String, posterId: String, status: String, seen: Boolean, repeat: Boolean, pct: Number, fee: Number, prize: Number, reward: Mixed, open: Boolean, code: String, sealed: String, fightId: String, fightVersion: Number, picks: Mixed, cur: Number, at: Number, day: String, lockedAt: Number, doneAt: Number, score: Number, target: Number, max: Number, sum: Mixed, win: Boolean, coins: Number, net: String }, [{ playerId: 1, at: -1 }, { status: 1, doneAt: -1 }]);
   const Config = mk('Config', { data: Mixed, order: Mixed, sponsors: Boolean });
@@ -41,29 +41,50 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
   const official = f => vault.open('fight:' + f._id, f.enc);
   const secret = e => vault.open('challenge:' + e._id, e.sealed);
   const sealCode = s => sha(['FMIP', s.fightId, s.pct, s.max, s.target, s.salt, s.x].join('|')).slice(0, 20).toUpperCase().match(/.{5}/g).join('-');
-  const playable = f => { if (f.status !== 'approved' || !f.on || f.video === 'unavailable' || !f.enc || !R.ROUNDS[f.sport]?.includes(f.rounds)) return null; const off = official(f); return R.officialErrors(f.sport, off, f.rounds).length ? null : off; };
+  const playable = f => { if (f.regOk === false || f.status !== 'approved' || !f.on || f.video === 'unavailable' || !f.enc || !R.ROUNDS[f.sport]?.includes(f.rounds)) return null; const off = official(f); return R.officialErrors(f.sport, off, f.rounds).length ? null : off; };
   const wrongRounds = (sport, n) => { if (!R.ROUNDS[sport].includes(n)) throw err(400, 'BAD_ROUNDS', `${R.SPORTS[sport].name} is played over ${R.isWr(sport) ? 'one match' : R.ROUNDS[sport].join(' or ') + ' rounds'}. This fight was scheduled for ${n}.`); };
-  const poster = f => ({ id: f._id, sport: f.sport, a: f.a, b: f.b, date: f.date, venue: f.venue, rounds: f.rounds, style: f.style, image: f.broken ? '' : f.image || '', feat: f.feat, ia: f.ia, ib: f.ib, sample: !!f.sample });
+  /* Registry pictures, kept from the last reading of the registry. */
+  let reg = { at: 0, busy: null, show: new Map() }; const photos = id => { const d = reg.show.get(id); return { pa: d?.pa || '', pb: d?.pb || '' }; };
+  const poster = f => ({ id: f._id, sport: f.sport, a: f.a, b: f.b, date: f.date, venue: f.venue, rounds: f.rounds, style: f.style, image: f.broken ? '' : f.image || '', feat: f.feat, ia: f.ia, ib: f.ib, sample: !!f.sample, ...photos(f._id), ready: true });
   const nameOf = u => cut(u?.playerName, 24) || cut(u?.firstName, 24) || 'Player';
   /* Kept for three seconds and cleared on every owner change, so a busy page does not unlock every fight each time. */
   let memo = null; const clear = () => { memo = null; };
   async function fightsNow(sport, pct) { if (memo && memo.pct === pct && Date.now() - memo.at < 3000) return memo.L.filter(x => !sport || x.f.sport === sport); const at = Date.now(), all = await readFights(pct); memo = { pct, at, L: all }; return all.filter(x => !sport || x.f.sport === sport); }
-  /* Private testing only. Copies the owner's verified fights from the registry into the test collections, once per server start.
-     There is no address for this, so nobody can call it, and it takes no input. It only reads the registry, adds missing copies,
-     and never changes a fight that is already here. The owner pages still need the administrator sign-in. */
-  let loading = null;
-  async function loadVerified() {
-    const ids = Object.keys(VERIFIED), have = new Set((await Fight.find({ _id: { $in: ids.map(i => 'reg-' + i) } }).select('_id').lean()).map(f => f._id)), need = ids.filter(i => !have.has('reg-' + i)); if (!need.length) return;
-    let added = 0; const left = [];
-    for (const m of await Shadow.find({ _id: { $in: need } }).lean()) {
-      const x = fromRegistry(m); if (!x.f || sha('fmip|' + x.id + '|' + JSON.stringify(x.off)).slice(0, 24) !== VERIFIED[x.id] || !R.ROUNDS[x.f.sport].includes(x.f.rounds)) { left.push(x.id); continue; }
-      const id = 'reg-' + x.id; try { await Fight.create({ _id: id, src: 'registry', ...x.f, on: true, status: 'approved', ver: true, sample: false, video: 'simulation', image: '', enc: vault.lock('fight:' + id, x.off), version: 1, uses: 0, at: Date.now() }); added++; } catch (e) { if (e.code !== 11000 && !/duplicate key/i.test(e.message)) throw e; }
-    }
-    if (left.length) console.log('Instant Play left out fights that no longer match what was verified:', left.join(', '));
-    if (added) note('owner', `${added} verified ${added === 1 ? 'fight' : 'fights'} copied for private testing`, 'Server import');
+  /* The library follows the Shadow Fight Registry by itself: read at most once a minute, never written to.
+     - Every fight on display is listed. One that is not ready is listed as Coming Soon or Not Yet Available, and can never be dealt.
+     - A fight becomes playable when an administrator has finalized it in the registry AND every scoring check here passes
+       (all rounds, all numbers, one winner per round, a valid finish, the right number of rounds for its sport).
+     - The past fights the owner already verified stay in on their fingerprint.
+     - Corrected scores on a finalized fight are picked up. A fight that is removed, switched off, reopened or used in an open mystery contest stops being dealt.
+     Challenges already dealt keep their own sealed copy, so nothing here can change a card in progress. */
+  async function registryRows() {
+    const who = { path: 'fighterAId fighterBId', select: 'displayName primaryImage' }, q = Shadow.find({}, { userPredictions: 0, AffiliateIds: 0, aiScoutingReport: 0, matchDescription: 0 });
+    return [...await (q.populate ? q.populate(who) : q).lean(), ...(ProWrestlingMatch ? await ProWrestlingMatch.find().lean() : [])].map(named);
   }
-  const testFights = () => box === 'instantplaytest_' ? (loading ||= loadVerified().catch(e => { loading = null; console.error('Instant Play import failed:', e.message); })) : null;
-  async function readFights(pct) { await testFights(); const sport = ''; const L = await Fight.find({ status: 'approved', on: true, ...(sport ? { sport } : {}) }).lean(), out = []; for (const f of L) { const off = playable(f); if (!off) continue; const max = R.maxScore(f.sport, off); if (R.reachable(f.sport, off, R.targetAt(max, pct))) out.push({ f, off, max }); } return out; }
+  async function readRegistry() {
+    const rows = await registryRows(), show = new Map(), have = new Map((await Fight.find({ src: 'registry' }).lean()).map(f => [f._id, f])), fresh = []; let fixed = 0;
+    for (const m of rows) {
+      const d = listing(m), id = 'reg-' + String(m._id), old = have.get(id), x = fromRegistry(m), good = !!x.f && R.ROUNDS[x.f.sport].includes(x.f.rounds), hash = good ? sha('fmip|' + x.id + '|' + JSON.stringify(x.off)).slice(0, 24) : '';
+      const ok = !!d && good && (finalized(m) || VERIFIED[x.id] === hash); if (d) show.set(id, d); have.delete(id);
+      if (!old) { if (ok) try { await Fight.create({ _id: id, src: 'registry', ...x.f, on: true, status: 'approved', ver: true, sample: false, video: 'simulation', image: '', enc: vault.lock('fight:' + id, x.off), version: 1, regHash: hash, regOk: true, uses: 0, at: Date.now() }); fresh.push(`${x.f.a} vs ${x.f.b}`); } catch (e) { if (e.code !== 11000 && !/duplicate key/i.test(e.message)) throw e; } continue; }
+      const set = {}, changed = !!old.regHash && old.regHash !== hash; if (!old.regHash && hash) set.regHash = hash;
+      if (ok && changed) { Object.assign(set, { regHash: hash, enc: vault.lock('fight:' + id, x.off), sport: x.f.sport, rounds: x.f.rounds, version: (old.version || 1) + 1 }); fixed++; }
+      const on = !!d && good && (ok || !changed); if (old.regOk !== on) set.regOk = on;
+      if (Object.keys(set).length) await Fight.updateOne({ _id: id, version: old.version }, { $set: set });
+    }
+    if (rows.length) for (const f of have.values()) if (f.regOk !== false) await Fight.updateOne({ _id: f._id }, { $set: { regOk: false } });
+    if (fresh.length) note('owner', `${fresh.length} finished ${fresh.length === 1 ? 'fight' : 'fights'} joined from the registry: ${fresh.join(', ')}`, 'Registry'); if (fixed) note('owner', `${fixed} ${fixed === 1 ? 'fight' : 'fights'} updated after a score correction in the registry`, 'Registry');
+    reg.show = show; reg.at = Date.now();
+  }
+  const follow = () => Date.now() - reg.at < 60000 ? null : (reg.busy ||= readRegistry().catch(e => { console.error('Instant Play could not read the registry:', e.message); reg.at = Date.now() - 45000; }).finally(() => { reg.busy = null; }));
+  /* Fights to show that cannot be played yet. No scores and no reason beyond the label. A fight the owner turned off in Instant Play is not shown. */
+  const pair = f => [f.sport, ...[f.a, f.b].map(x => x.toLowerCase()).sort(), f.date].join('|');
+  async function waiting(L) {
+    const ready = new Set(L.map(x => x.f._id)), seen = new Set(L.map(x => pair(x.f))), off = new Set((await Fight.find({ src: 'registry', on: false }).select('_id').lean()).map(f => f._id)), out = [];
+    for (const [id, d] of reg.show) { const k = pair(d); if (ready.has(id) || off.has(id) || seen.has(k)) continue; seen.add(k); const { final, ...f } = d; out.push({ ...f, id, image: '', ready: false, label: final ? 'Not Yet Available' : 'Coming Soon' }); }
+    return out;
+  }
+  async function readFights(pct) { await follow(); const L = await Fight.find({ status: 'approved', on: true }).lean(), out = []; for (const f of L) { const off = playable(f); if (!off) continue; const max = R.maxScore(f.sport, off); if (R.reachable(f.sport, off, R.targetAt(max, pct))) out.push({ f, off, max }); } return out; }
   /* Typical number ranges need enough fights that they say nothing about one of them. */
   function typical(L) { const out = {}; for (const k in R.SPORTS) { const M = L.filter(x => x.f.sport === k && !x.f.sample); if (M.length < 8) continue; const all = M.flatMap(x => x.off.stats.flat()); out[k] = R.SPORTS[k].stats.map((_, q) => { const v = all.map(r => r[q]).sort((a, b) => a - b), at = p => v[Math.floor(p * (v.length - 1))]; return [at(.1), at(.9)]; }); } return out; }
   const balanceOf = (p, E) => SIM_START + p.topups * 50 + E.filter(e => e.status !== 'void').reduce((t, e) => t - (e.fee || 0) + (e.status === 'done' && e.win ? e.prize || 0 : 0), 0);
@@ -198,10 +219,10 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
   app.use(base, testersOnly);
   const play = [rateLimit({ windowMs: 60000, max: Number(process.env.INSTANT_PLAY_RATE || 60), keyPrefix: 'ip-play', keyBy: 'caller' }), verifyToken, requirePlayer];
   app.get(base + '/state', maybe, json(async req => {
-    const { cfg, order, sponsors } = await config(), L = await fightsNow('', cfg.pct), pub = clone(cfg); delete pub.staff; delete pub.restAfter;
+    const { cfg, order, sponsors } = await config(), L = await fightsNow('', cfg.pct), W = await waiting(L), pub = clone(cfg); delete pub.staff; delete pub.restAfter;
     let me = null; if (req.user?.id && (!req.user.scope || req.user.scope === 'player')) try { const m = await playerFor(req); const E = await mine(m.id); me = await myState(m, cfg, E); const seen = new Set(E.filter(e => e.status !== 'void').map(e => e.fightId)); me.left = Object.fromEntries(Object.keys(R.SPORTS).map(k => [k, L.filter(x => x.f.sport === k && !seen.has(x.f._id)).length])); } catch (e) { if (e.status !== 401) throw e; }
     const recent = (await Challenge.find({ status: 'done' }).sort({ doneAt: -1 }).limit(6).lean()).map(e => ({ who: e.who, sport: e.sport, score: e.score, pct: e.pct, win: e.win, at: e.doneAt }));
-    return { realMoney: REAL_MONEY, cfg: pub, order, sponsors, posters: L.filter(x => cfg.sports[x.f.sport]).map(x => poster(x.f)), typical: typical(L), recent, me };
+    return { realMoney: REAL_MONEY, cfg: pub, order, sponsors, posters: [...L.map(x => poster(x.f)), ...W].filter(f => cfg.sports[f.sport]), typical: typical(L), recent, me };
   }));
   app.get(base + '/leaderboard', maybe, json(async req => hideIds(await board({ mode: String(req.query.mode), per: String(req.query.per), sport: String(req.query.sport) }), String(req.user?.id || ''))));
   app.get(base + '/posters/:id', async (req, res) => { try { const p = await Poster.findById(String(req.params.id)).lean(); if (!p || (process.env.INSTANT_PLAY_PUBLIC !== 'on' && (!p.v || String(req.query.v || '') !== p.v))) return res.sendStatus(404); res.set({ 'Content-Type': p.type, 'Cache-Control': 'public, max-age=86400', 'X-Content-Type-Options': 'nosniff' }); return res.send(Buffer.from(p.body.buffer || p.body)); } catch (e) { return res.sendStatus(500); } });
@@ -221,7 +242,7 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
 
   /* ---------- owner back office ---------- */
   const admin = [verifyAdminToken], boss = req => cut(req.admin?.email, 80) || 'Owner';
-  const ownerFight = f => ({ ...f, id: f._id, _id: undefined, enc: undefined, off: f.enc ? official(f) : null });
+  const ownerFight = f => ({ ...f, ...photos(f._id), id: f._id, _id: undefined, enc: undefined, off: f.enc ? official(f) : null });
   const usedBy = L => { const m = {}; L.forEach(e => { if (e.net) (m[e.net] ||= {})[e.who + '|' + e.playerId] = 1; }); return Object.values(m).map(Object.keys).filter(x => x.length > 1).map(x => x.map(y => y.split('|')[0])); };
   app.get(base + '/admin/state', ...admin, json(async () => {
     const c = await config(), F = await Fight.find().sort({ at: 1 }).lean(), E = await Challenge.find().sort({ at: -1 }).limit(2000).lean(), log = await Log.find().sort({ at: -1 }).limit(200).lean();
@@ -274,7 +295,7 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
   }));
   /* Reads the existing registry and copies chosen fights. The registry record itself is never changed. */
   app.post(base + '/admin/registry', ...admin, json(async req => {
-    const rows = [...await Shadow.find().lean(), ...(ProWrestlingMatch ? await ProWrestlingMatch.find().lean() : [])], pick = Array.isArray(req.body?.add) ? new Set(req.body.add.map(String)) : null, have = new Map((await Fight.find({ src: 'registry' }).lean()).map(f => [f._id, f])), out = []; let added = 0;
+    const rows = await registryRows(), pick = Array.isArray(req.body?.add) ? new Set(req.body.add.map(String)) : null, have = new Map((await Fight.find({ src: 'registry' }).lean()).map(f => [f._id, f])), out = []; let added = 0;
     for (const m of rows) {
       const x = fromRegistry(m); if (!x.f) { out.push({ id: x.id, name: x.name, state: 'blocked', why: x.why }); continue; } const id = 'reg-' + x.id, old = have.get(id), same = old && JSON.stringify(official(old)) === JSON.stringify(x.off); let state = !old ? 'new' : same ? 'have' : 'differs';
       if (pick?.has(x.id) && state === 'new') { await Fight.create({ _id: id, src: 'registry', ...x.f, on: true, status: 'scored', ver: false, sample: false, video: 'simulation', image: '', enc: vault.lock('fight:' + id, x.off), version: 1, uses: 0, at: Date.now() }); state = 'have'; added++; }
