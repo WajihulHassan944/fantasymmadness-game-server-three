@@ -179,7 +179,7 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
   };
   const maybe = (req, res, next) => { const h = String(req.headers.authorization || ''); return h.length > 20 ? verifyToken(req, { sendStatus: () => next(), status: () => ({ json: () => next() }) }, next) : next(); };
   /* PRIVATE UNTIL LAUNCH. Every address below needs a signed-in, verified account on the tester list: the owner's own
-     addresses plus INSTANT_PLAY_TESTERS (emails separated by commas). Only INSTANT_PLAY_PUBLIC=on, set after the owner
+     addresses and player account plus INSTANT_PLAY_TESTERS (emails or account ids separated by commas). Only INSTANT_PLAY_PUBLIC=on, set after the owner
      approves the launch, opens it to customers. The owner pages keep their administrator sign-in.
      Pictures cannot send a sign-in, so an uploaded poster opens only with the private code (v) in the address a tester receives. */
   const allowed = new Set([...testers, ...String(process.env.INSTANT_PLAY_TESTERS || '').split(/[\s,;]+/)].map(x => String(x || '').trim().toLowerCase()).filter(Boolean));
@@ -190,7 +190,7 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
     return verifyToken(req, res, () => requirePlayer(req, res, async () => {
       try {
         const id = String(req.user?.id || req.user?._id || ''), user = mongoose.isValidObjectId(id) ? await User.findById(id).select('email verified').lean() : null;
-        if (user?.verified === true && allowed.has(String(user.email || '').trim().toLowerCase())) return next();
+        if (user?.verified === true && (allowed.has(id.toLowerCase()) || allowed.has(String(user.email || '').trim().toLowerCase()))) return next();
         return refuse(res, 403, 'TESTERS_ONLY', 'FM INSTANT PLAY is in private testing and is not open yet.');
       } catch (e) { console.error('Instant Play tester check failed:', e.message); return refuse(res, 503, 'SERVER', 'Something went wrong. Please try again.'); }
     }));

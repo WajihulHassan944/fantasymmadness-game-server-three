@@ -27426,7 +27426,7 @@ app.use((req, _res, next) => {
 require('./instant-play')({
   app, mongoose, verifyToken, verifyAdminToken, requirePlayer: requireScope(TOKEN_SCOPES.PLAYER),
   checkPlayEligibility, rateLimit, User, Shadow, ProWrestlingMatch,
-  testers: [OWNER_EMAIL, OWNER_NOTIFICATION_EMAIL],
+  testers: [OWNER_EMAIL, OWNER_NOTIFICATION_EMAIL, '670d20640321894aa12fcc8c'], // the last one is the owner's player account
 });
 
 

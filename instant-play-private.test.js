@@ -6,7 +6,7 @@ Object.assign(process.env, { INSTANT_PLAY_ENV: 'on', INSTANT_PLAY_TEST: 'on', JW
 delete process.env.INSTANT_PLAY_PUBLIC;
 const id = n => String(n).padStart(24, '0'), people = {
   [id(1)]: { email: 'tester@example.test', verified: true }, [id(2)]: { email: 'customer@example.test', verified: true },
-  [id(3)]: { email: 'owner@example.test', verified: true }, [id(4)]: { email: 'tester@example.test', verified: false },
+  [id(3)]: { email: 'owner@example.test', verified: true }, [id(4)]: { email: 'tester@example.test', verified: false }, [id(5)]: { email: 'elsewhere@example.test', verified: true },
 };
 const token = (n, scope = 'player') => jwt.sign({ id: id(n), scope }, process.env.JWT_SECRET);
 const verifyToken = (req, res, next) => { try { req.user = jwt.verify(String(req.headers.authorization || '').split(' ')[1], process.env.JWT_SECRET); } catch (e) { return res.sendStatus(403); } next(); };
@@ -15,7 +15,7 @@ const quiet = console.log, noisy = console.error; console.log = console.error = 
 require('./instant-play')({
   app, mongoose, verifyToken, verifyAdminToken: (req, res) => res.status(401).json({ code: 'ADMIN_AUTH_REQUIRED' }),
   requirePlayer: (req, res, next) => req.user.scope === 'player' ? next() : res.status(403).json({ code: 'WRONG_TOKEN_SCOPE' }),
-  checkPlayEligibility: () => null, rateLimit: () => (req, res, next) => next(), testers: ['owner@example.test'],
+  checkPlayEligibility: () => null, rateLimit: () => (req, res, next) => next(), testers: ['owner@example.test', id(5)],
   User: { findById: x => ({ select: () => ({ lean: async () => people[x] || null }) }) }, Shadow: { find: () => ({ lean: async () => [] }) },
 });
 app.get('/api/public/other', (req, res) => res.json({ ok: true }));
@@ -31,7 +31,7 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
       r = await call(m, at, token(1, 'affiliate')); assert.equal(r.status, 403); r = await call(m, at, 'forged'); assert.equal(r.status, 403);
     }
     /* A tester and the owner get past the check. There is no database here, so the game then answers with its own error. */
-    for (const who of [1, 3]) { const r = await call('GET', '/api/instant-play/state', token(who)); assert.equal(r.status, 500); assert.equal(r.body.code, 'SERVER'); }
+    for (const who of [1, 3, 5]) { const r = await call('GET', '/api/instant-play/state', token(who)); assert.equal(r.status, 500); assert.equal(r.body.code, 'SERVER'); }
     assert.equal((await call('GET', '/api/instant-play/admin/state')).body.code, 'ADMIN_AUTH_REQUIRED');
     assert.equal((await call('GET', '/api/public/other')).status, 200, 'the rest of the site is untouched');
     /* Posters: only with the exact private code. */
