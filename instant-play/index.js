@@ -39,7 +39,7 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
 
   /* ---------- small helpers ---------- */
   const note = (kind, text, who = '', entry = '') => Log.create({ _id: crypto.randomUUID(), at: Date.now(), kind, text: cut(text, 240), who, entry }).catch(e => console.error('Instant Play log failed:', e.message));
-  async function config() { const c = await Config.findById('main').lean(); return { cfg: { ...clone(DEFAULTS), ...(c?.data || {}), sports: { ...DEFAULTS.sports, ...(c?.data?.sports || {}) } }, order: c?.order || null, sponsors: c?.sponsors === true }; }
+  async function config() { const c = await Config.findById('main').lean(); return { cfg: { ...clone(DEFAULTS), ...(live ? { paidOn: false } : {}), ...(c?.data || {}), sports: { ...DEFAULTS.sports, ...(c?.data?.sports || {}) } }, order: c?.order || null, sponsors: c?.sponsors === true }; }
   const official = f => vault.open('fight:' + f._id, f.enc);
   const secret = e => vault.open('challenge:' + e._id, e.sealed);
   const sealCode = s => sha(['FMIP', s.fightId, s.pct, s.max, s.target, s.salt, s.x].join('|')).slice(0, 20).toUpperCase().match(/.{5}/g).join('-');
@@ -75,21 +75,24 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
     if (mongoose.isValidObjectId(id)) { m = await Shadow.findById(id).populate(who).lean(); if (!m && ProWrestlingMatch) m = await ProWrestlingMatch.findById(id).lean(); }
     const w = m && weigh(named(m)); return !!w && w.good && w.x.f.sport === f.sport && w.x.f.rounds === f.rounds && w.hash === copyPrint(f);
   }
+  /* Held out of play at launch until the owner has verified the official results: Graidia v Whittaker, Holloway v Gaethje, Toney v Jirov.
+     The owner's switch in the back office puts each one back. The registry itself is not touched. */
+  const HELD = new Set(['6702e576c59fc102b84623ed', '670e71f13a56df6bee85e7da', '66ee19d922a1cfee02c10738'].map(x => 'reg-' + x)), startsOn = id => !(live && HELD.has(id));
   /* Once, at the first public reading: the owner's own settings, posters, video links and fight choices come over from private testing.
      No player, challenge, score, balance or log is copied, and the test records are left as they are. */
   async function carryOver() {
     if (!live || await Fight.estimatedDocumentCount()) return;
     const from = n => mongoose.connection.db.collection('instantplaytest_' + n), old = makeVault(keyFor('fm-instant-play-test')), add = (M, x) => M.create(x).catch(e => { if (e.code !== 11000) throw e; });
-    for (const c of await from('config').find().toArray()) await add(Config, c);
+    for (const c of await from('config').find().toArray()) await add(Config, c._id === 'main' ? { ...c, data: { ...(c.data || {}), paidOn: false } } : c); /* Launch is free play only. The planned entry amount is kept. */
     for (const p of await from('posters').find().toArray()) await add(Poster, { ...p, body: Buffer.from(p.body.buffer || p.body) });
-    for (const f of await from('fights').find().toArray()) try { await add(Fight, { ...f, enc: vault.lock('fight:' + f._id, old.open('fight:' + f._id, f.enc)), regHash: '', regOk: false, uses: 0 }); } catch (e) { console.error('Instant Play could not carry a test fight over:', e.message); }
+    for (const f of await from('fights').find().toArray()) try { await add(Fight, { ...f, enc: vault.lock('fight:' + f._id, old.open('fight:' + f._id, f.enc)), regHash: '', regOk: false, uses: 0, ...(startsOn(f._id) ? {} : { on: false }) }); } catch (e) { console.error('Instant Play could not carry a test fight over:', e.message); }
   }
   async function readRegistry() {
     await carryOver();
     const rows = await registryRows(), show = new Map(), tally = { same: 0, fixed: [], shut: [] }, have = new Map((await Fight.find({ src: 'registry' }).lean()).map(f => [f._id, f])), fresh = [];
     for (const m of rows) {
       const id = 'reg-' + String(m._id), old = have.get(id), { d, x, good, hash, ok } = weigh(m); if (d) show.set(id, d); have.delete(id);
-      if (!old) { if (ok) try { await Fight.create({ _id: id, src: 'registry', ...x.f, on: true, status: 'approved', ver: true, sample: false, video: 'simulation', image: '', enc: vault.lock('fight:' + id, x.off), version: 1, regHash: hash, regOk: true, uses: 0, at: Date.now() }); fresh.push(`${x.f.a} vs ${x.f.b}`); } catch (e) { if (e.code !== 11000 && !/duplicate key/i.test(e.message)) throw e; } continue; }
+      if (!old) { if (ok) try { await Fight.create({ _id: id, src: 'registry', ...x.f, on: startsOn(id), status: 'approved', ver: true, sample: false, video: 'simulation', image: '', enc: vault.lock('fight:' + id, x.off), version: 1, regHash: hash, regOk: true, uses: 0, at: Date.now() }); fresh.push(`${x.f.a} vs ${x.f.b}`); } catch (e) { if (e.code !== 11000 && !/duplicate key/i.test(e.message)) throw e; } continue; }
       /* Every reading opens the copy itself and compares every score, so the registry is always the one record that counts. */
       const first = !old.regHash, changed = good && (copyPrint(old) !== hash || old.sport !== x.f.sport || old.rounds !== x.f.rounds), set = {};
       if (ok && changed) { Object.assign(set, { regHash: hash, enc: vault.lock('fight:' + id, x.off), sport: x.f.sport, rounds: x.f.rounds, version: (old.version || 1) + 1 }); tally.fixed.push(`${old.a} vs ${old.b}`); }
