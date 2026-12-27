@@ -76,10 +76,9 @@ function listing(m, now = Date.now()) {
   const w = wr(m), sport = sportOf(m), t = new Date(fought(m)).getTime();
   if (!sport || /^(cancelled|canceled)$/i.test(txt(m.status)) || (w && !finalized(m) && !(fought(m) && t < now))) return null;
   const a = person(w ? m.competitorA?.displayName : m.matchFighterA), b = person(w ? m.competitorB?.displayName : m.matchFighterB); if (!a || !b || [a, b, txt(m.matchName)].some(x => /^test\b/i.test(x))) return null;
-  /* Fighter pictures from the owner's own library, cut out on a clear background. Bare knuckle keeps the approved bare-fist artwork,
-     because a fighter's library picture can show gloves or wraps. */
-  const pic = u => /^https:\/\/res\.cloudinary\.com\/[^\s"'<>]+\/upload\/[^\s"'<>]+\.(png|webp)$/i.test(txt(u)) ? txt(u) : '', pa = pic(w ? m.competitorA?.image : m.fighterAImage), pb = pic(w ? m.competitorB?.image : m.fighterBImage), both = pa && pb && sport !== 'bareknuckle';
-  return { id, sport, a, b, date: when(fought(m)), venue: place(m.venue || (w ? m.eventName : m.matchName)) || 'Venue not recorded', rounds: w ? 1 : n(m.maxRounds) || 0, style: styleOf(a, b), pa: both ? pa : '', pb: both ? pb : '', final: finalized(m) };
+  /* The pictures the registry holds: both fighters and the fight poster. artwork.js decides which of them the card shows. */
+  const ra = txt(w ? m.competitorA?.image : m.fighterAImage), rb = txt(w ? m.competitorB?.image : m.fighterBImage), rp = [m.fightPosterImage, m.promotionBackground].map(txt).find(u => /^https:\/\//.test(u)) || '';
+  return { id, sport, a, b, date: when(fought(m)), venue: place(m.venue || (w ? m.eventName : m.matchName)) || 'Venue not recorded', rounds: w ? 1 : n(m.maxRounds) || 0, style: styleOf(a, b), ra, rb, rp, final: finalized(m) };
 }
 /* The same names and pictures the rest of the website shows: the fighter library first, then what is typed on the fight. */
 function named(m) {

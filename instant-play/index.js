@@ -4,7 +4,7 @@
    - There is no payment code here. The $5 entry is pretend money, and REAL_MONEY cannot be switched on by a setting.
    - The fight, its maximum and its target are chosen and kept here. A customer receives them only after the card is locked. */
 const crypto = require('crypto');
-const R = require('./rules'), makeVault = require('./vault'), { fromRegistry, listing, finalized, named } = require('./registry'), VERIFIED = require('./verified');
+const R = require('./rules'), makeVault = require('./vault'), { fromRegistry, listing, finalized, named } = require('./registry'), VERIFIED = require('./verified'), A = require('./artwork');
 const REAL_MONEY = false, SIM_START = 50;
 const DEFAULTS = Object.freeze({ open: true, freeOn: true, paidOn: true, sports: { boxing: true, mma: true, kickboxing: true, bareknuckle: true, wrestling: true }, pct: 60, showTarget: false, win: 500, play: 50, fee: 5, prize: null, max: 20, minFree: 0, restAfter: 0, staff: '', rev: 4 });
 const err = (status, code, message, extra) => Object.assign(new Error(message), { status, code, extra });
@@ -13,7 +13,7 @@ const sha = t => crypto.createHash('sha256').update(t).digest('hex');
 const cut = (v, n) => String(v ?? '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, n);
 const dayKey = t => new Date(t).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
 
-module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyAdminToken, requirePlayer, checkPlayEligibility, rateLimit, User, Shadow, ProWrestlingMatch, testers = [] }) {
+module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyAdminToken, requirePlayer, checkPlayEligibility, rateLimit, User, Shadow, ProWrestlingMatch, testers = [], cloudinary = null }) {
   /* The private preview of the fm-instant-play branch turns itself on, in test mode only. The live server needs its settings. */
   const preview = process.env.VERCEL_ENV === 'preview' && process.env.VERCEL_GIT_COMMIT_REF === 'fm-instant-play';
   /* THE LAUNCH VERSION. Only as the live production release does it open to customers. Anywhere else it stays private like before. */
@@ -36,6 +36,7 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
   const claim = async (id, challengeId) => { try { await Claim.create({ _id: id, challengeId, at: Date.now() }); return true; } catch (e) { if (e.code === 11000 || /duplicate key/i.test(e.message)) return false; throw e; } };
   const freeSlot = (player, challengeId) => Claim.deleteOne({ _id: 'player:' + player, challengeId });
   const Poster = mk('Posters', { type: String, body: Buffer, v: String });
+  const Art = mk('Artwork', { url: String, kind: String, ok: Boolean, use: String, w: Number, h: Number, why: String, cut: Boolean, at: Number }), ArtPick = mk('Artpicks', { art: String });
 
   /* ---------- small helpers ---------- */
   const note = (kind, text, who = '', entry = '') => Log.create({ _id: crypto.randomUUID(), at: Date.now(), kind, text: cut(text, 240), who, entry }).catch(e => console.error('Instant Play log failed:', e.message));
@@ -47,7 +48,18 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
   const playable = f => { if ((f.src === 'registry' && f.regOk !== true) || f.status !== 'approved' || !f.on || f.video === 'unavailable' || !f.enc || !R.ROUNDS[f.sport]?.includes(f.rounds)) return null; let off; try { off = official(f); } catch (e) { return null; } return R.officialErrors(f.sport, off, f.rounds).length ? null : off; };
   const wrongRounds = (sport, n) => { if (!R.ROUNDS[sport].includes(n)) throw err(400, 'BAD_ROUNDS', `${R.SPORTS[sport].name} is played over ${R.isWr(sport) ? 'one match' : R.ROUNDS[sport].join(' or ') + ' rounds'}. This fight was scheduled for ${n}.`); };
   /* Registry pictures, kept from the last reading of the registry. */
-  let reg = { at: 0, busy: null, show: new Map() }; const photos = id => { const d = reg.show.get(id); return { pa: d?.pa || '', pb: d?.pb || '' }; };
+  let reg = { at: 0, busy: null, show: new Map() }; 
+  /* Card artwork: the owner's choice for a fight, or the best picture that passed its check. See artwork.js. */
+  let art = { seen: new Map(), pick: new Map(), busy: null }; const artId = u => sha(u).slice(0, 24), shows = id => A.resolve(reg.show.get(id), art.pick.get(id) || 'auto', u => art.seen.get(artId(u)));
+  const photos = id => { const { how, why, ...x } = shows(id); return x; };
+  const upload = cloudinary?.config?.().api_key ? async (from, public_id) => (await cloudinary.uploader.upload(from, { public_id, overwrite: false, resource_type: 'image', timeout: 45000 })).secure_url : null;
+  /* New pictures are checked a few at a time after a reading of the registry, never while a customer waits. A pause or an outage only means it is tried again. */
+  async function readyArt(show) {
+    const want = new Map(); for (const d of show.values()) for (const [u, kind] of [[d.ra, 'photo'], [d.rb, 'photo'], [d.rp, 'poster']]) if (u && !art.seen.has(artId(u))) want.set(u, kind);
+    const one = async ([url, kind], up) => { try { const x = await A.prepare(url, kind, { upload: up, hash: artId }); if (x.why === 'background' && upload) return url; const row = { url: url.slice(0, 400), kind, ...x, at: Date.now() }; await Art.updateOne({ _id: artId(url) }, { $set: row }, { upsert: true }); art.seen.set(artId(url), row); } catch (e) { console.error('Instant Play artwork will be tried again:', e.message); } return null; };
+    const L = [...want].slice(0, 24), left = []; for (let i = 0; i < L.length; i += 8) left.push(...(await Promise.all(L.slice(i, i + 8).map(x => one(x, null)))).filter(Boolean)); for (const u of left.slice(0, 2)) await one([u, want.get(u)], upload);
+  }
+  async function loadArt() { const [a, b] = await Promise.all([Art.find().lean(), ArtPick.find().lean()]); art.seen = new Map(a.map(x => [x._id, x])); art.pick = new Map(b.map(x => [x._id, x.art])); }
   const poster = f => ({ id: f._id, sport: f.sport, a: f.a, b: f.b, date: f.date, venue: f.venue, rounds: f.rounds, style: f.style, image: f.broken ? '' : f.image || '', feat: f.feat, ia: f.ia, ib: f.ib, sample: !!f.sample, ...photos(f._id), ready: true });
   const nameOf = u => cut(u?.playerName, 24) || cut(u?.firstName, 24) || 'Player';
   /* Kept for three seconds and cleared on every owner change, so a busy page does not unlock every fight each time. */
@@ -105,14 +117,15 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
     if (rows.length) for (const f of have.values()) if (f.regOk !== false) { tally.shut.push(`${f.a} vs ${f.b}`); await Fight.updateOne({ _id: f._id }, { $set: { regOk: false } }); }
     if (fresh.length) note('owner', `${fresh.length} finished ${fresh.length === 1 ? 'fight' : 'fights'} joined from the registry: ${fresh.join(', ')}`, 'Registry'); if (tally.fixed.length) note('owner', `Scores updated to match the registry: ${tally.fixed.join(', ')}`, 'Registry');
     if (tally.same || tally.shut.length) note('owner', `Score check: ${tally.same} imported ${tally.same === 1 ? 'fight matches' : 'fights match'} the registry exactly, ${tally.fixed.length} corrected, ${tally.shut.length} taken out of play${tally.shut.length ? ': ' + tally.shut.join(', ') : ''}`, 'Registry');
-    reg.show = show; reg.at = Date.now();
+    await loadArt().catch(e => console.error('Instant Play artwork list:', e.message)); reg.show = show; reg.at = Date.now();
+    if (!art.busy) { art.busy = readyArt(show).catch(e => console.error('Instant Play artwork:', e.message)).finally(() => { art.busy = null; clear(); }); try { globalThis[Symbol.for('@vercel/request-context')]?.get?.()?.waitUntil?.(art.busy); } catch (e) { /* it carries on with the next request */ } }
   }
   const follow = () => Date.now() - reg.at < 60000 ? null : (reg.busy ||= readRegistry().catch(e => { console.error('Instant Play could not read the registry:', e.message); reg.at = Date.now() - 45000; }).finally(() => { reg.busy = null; }));
   /* Fights to show that cannot be played yet. No scores and no reason beyond the label. A fight the owner turned off in Instant Play is not shown. */
   const pair = f => [f.sport, ...[f.a, f.b].map(x => x.toLowerCase()).sort(), f.date].join('|');
   async function waiting(L) {
     const ready = new Set(L.map(x => x.f._id)), seen = new Set(L.map(x => pair(x.f))), off = new Set((await Fight.find({ src: 'registry', on: false }).select('_id').lean()).map(f => f._id)), out = [];
-    for (const [id, d] of reg.show) { const k = pair(d); if (ready.has(id) || off.has(id) || seen.has(k)) continue; seen.add(k); const { final, ...f } = d; out.push({ ...f, id, image: '', ready: false, label: final ? 'Not Yet Available' : 'Coming Soon' }); }
+    for (const [id, d] of reg.show) { const k = pair(d); if (ready.has(id) || off.has(id) || seen.has(k)) continue; seen.add(k); const { final, ra, rb, rp, ...f } = d; out.push({ ...f, ...photos(id), id, image: '', ready: false, label: final ? 'Not Yet Available' : 'Coming Soon' }); }
     return out;
   }
   async function readFights(pct) { await follow(); const L = await Fight.find({ status: 'approved', on: true }).lean(), out = []; for (const f of L) { const off = playable(f); if (!off) continue; const max = R.maxScore(f.sport, off); if (R.reachable(f.sport, off, R.targetAt(max, pct))) out.push({ f, off, max }); } return out; }
@@ -281,8 +294,10 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
   const ownerFight = f => ({ ...f, ...photos(f._id), id: f._id, _id: undefined, enc: undefined, off: f.enc ? official(f) : null });
   const usedBy = L => { const m = {}; L.forEach(e => { if (e.net) (m[e.net] ||= {})[e.who + '|' + e.playerId] = 1; }); return Object.values(m).map(Object.keys).filter(x => x.length > 1).map(x => x.map(y => y.split('|')[0])); };
   app.get(base + '/admin/state', ...admin, json(async () => {
+    await follow();
     const c = await config(), F = await Fight.find().sort({ at: 1 }).lean(), E = await Challenge.find().sort({ at: -1 }).limit(2000).lean(), log = await Log.find().sort({ at: -1 }).limit(200).lean();
-    return { ...c, fights: F.map(ownerFight), log, shared: usedBy(E.slice(0, 500)), rows: E.map(e => ({ id: e._id, who: e.who, pid: e.playerId, sport: e.sport, mode: e.mode, status: e.status, seen: e.seen, fee: e.fee, prize: e.prize, at: e.doneAt || e.at, pct: e.pct, code: e.code, coins: e.coins || 0, fightId: e.fightId, ...(e.status === 'done' ? { score: e.score, target: e.target, max: e.max, win: e.win, picks: e.picks } : {}) })) };
+    const mine = new Map(F.map(f => [f._id, f])), pics = [...reg.show].map(([id, d]) => { const x = shows(id), f = mine.get(id); return { id, a: d.a, b: d.b, sport: d.sport, ready: !!(f && f.regOk && f.on), own: !!f?.image, choice: art.pick.get(id) || 'auto', how: x.how, why: x.why, pa: x.pa, pb: x.pb, rp: x.rp, wide: x.wide, bk: x.bk, style: d.style, poster: !!d.rp }; });
+    return { ...c, art: pics, fights: F.map(ownerFight), log, shared: usedBy(E.slice(0, 500)), rows: E.map(e => ({ id: e._id, who: e.who, pid: e.playerId, sport: e.sport, mode: e.mode, status: e.status, seen: e.seen, fee: e.fee, prize: e.prize, at: e.doneAt || e.at, pct: e.pct, code: e.code, coins: e.coins || 0, fightId: e.fightId, ...(e.status === 'done' ? { score: e.score, target: e.target, max: e.max, win: e.win, picks: e.picks } : {}) })) };
   }));
   app.use(base + '/admin', (req, res, next) => { if (req.method !== 'GET') { clear(); res.on('finish', clear); } next(); });
   app.put(base + '/admin/config', ...admin, json(async req => {
@@ -323,6 +338,11 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
     if (p.status === 'approved' && !scores && f.status !== 'approved') { const bad = R.officialErrors(sport, off, rounds); if (bad.length) throw err(400, 'BAD_SCORES', bad[0]); wrongRounds(sport, rounds); set.status = 'approved'; if (!('on' in p)) set.on = true; said.push('approved'); }
     if (Object.keys(set).length) await Fight.updateOne({ _id: f._id }, { $set: set }); if (said.length) note('owner', `${f.a} vs ${f.b}: ${said.join(', ')}`, who); return ownerFight({ ...f, ...set });
   }
+  /* The owner's choice of picture for any fight on display. Automatic, both cutouts, the registry's fight poster, or the drawn artwork. */
+  app.put(base + '/admin/art/:id', ...admin, json(async req => {
+    const id = String(req.params.id), choice = String(req.body?.art || ''), d = reg.show.get(id); if (!d) throw err(404, 'NO_FIGHT', 'That fight could not be found.'); if (!A.CHOICES.includes(choice)) throw err(400, 'BAD_ART', 'Please choose one of the four pictures.');
+    if (choice === 'auto') await ArtPick.deleteOne({ _id: id }); else await ArtPick.updateOne({ _id: id }, { $set: { art: choice } }, { upsert: true }); art.pick.set(id, choice); const x = shows(id); note('owner', `${d.a} vs ${d.b}: picture set to ${{ auto: 'automatic', cut: 'fighter cutouts', poster: 'registry poster', drawn: 'drawn artwork' }[choice]}`, boss(req)); return { how: x.how, why: x.why };
+  }));
   app.patch(base + '/admin/fights/:id', ...admin, json(async req => { const f = await Fight.findById(String(req.params.id)).lean(); if (!f) throw err(404, 'NO_FIGHT', 'That fight could not be found.'); return { fight: await change(f, req.body || {}, boss(req)) }; }));
   app.post(base + '/admin/fights', ...admin, json(async req => {
     const p = req.body || {}, sport = String(p.sport), rounds = Number(p.rounds); if (!R.isSport(sport) || !cut(p.a, 34) || !cut(p.b, 34)) throw err(400, 'BAD_FIGHT', 'A sport and both fighters are needed.'); const bad = R.officialErrors(sport, p.off, rounds); if (bad.length) throw err(400, 'BAD_SCORES', bad[0]); wrongRounds(sport, rounds);

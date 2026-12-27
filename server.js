@@ -27437,7 +27437,7 @@ app.use((req, _res, next) => {
 // FM INSTANT PLAY. Off unless INSTANT_PLAY_ENV=on. Additive: its own collections, no payment code, no changes to existing routes.
 require('./instant-play')({
   app, mongoose, verifyToken, verifyAdminToken, requirePlayer: requireScope(TOKEN_SCOPES.PLAYER),
-  checkPlayEligibility, rateLimit, User, Shadow, ProWrestlingMatch,
+  checkPlayEligibility, rateLimit, User, Shadow, ProWrestlingMatch, cloudinary,
   testers: [OWNER_EMAIL, OWNER_NOTIFICATION_EMAIL, '670d20640321894aa12fcc8c'], // the last one is the owner's player account
 });
 
