@@ -4,7 +4,7 @@
    - There is no payment code here. The $5 entry is pretend money, and REAL_MONEY cannot be switched on by a setting.
    - The fight, its maximum and its target are chosen and kept here. A customer receives them only after the card is locked. */
 const crypto = require('crypto');
-const R = require('./rules'), makeVault = require('./vault'), { fromRegistry, listing, finalized, named } = require('./registry'), VERIFIED = require('./verified'), A = require('./artwork');
+const R = require('./rules'), makeVault = require('./vault'), { fromRegistry, listing, finalized, named } = require('./registry'), VERIFIED = require('./verified'), A = require('./artwork'), { play: playVideo } = require('./videos');
 const REAL_MONEY = false, SIM_START = 50;
 const DEFAULTS = Object.freeze({ open: true, freeOn: true, paidOn: true, sports: { boxing: true, mma: true, kickboxing: true, bareknuckle: true, wrestling: true }, pct: 60, showTarget: false, win: 500, play: 50, fee: 5, prize: null, max: 20, minFree: 0, restAfter: 0, staff: '', rev: 4 });
 const err = (status, code, message, extra) => Object.assign(new Error(message), { status, code, extra });
@@ -13,7 +13,7 @@ const sha = t => crypto.createHash('sha256').update(t).digest('hex');
 const cut = (v, n) => String(v ?? '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, n);
 const dayKey = t => new Date(t).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
 
-module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyAdminToken, requirePlayer, checkPlayEligibility, rateLimit, User, Shadow, ProWrestlingMatch, testers = [], cloudinary = null }) {
+module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyAdminToken, requirePlayer, checkPlayEligibility, rateLimit, User, Shadow, ProWrestlingMatch, testers = [], cloudinary = null, videos = null }) {
   /* The private preview of the fm-instant-play branch turns itself on, in test mode only. The live server needs its settings. */
   const preview = process.env.VERCEL_ENV === 'preview' && process.env.VERCEL_GIT_COMMIT_REF === 'fm-instant-play';
   /* THE LAUNCH VERSION. Only as the live production release does it open to customers. Anywhere else it stays private like before. */
@@ -25,7 +25,7 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
   const keyFor = name => process.env.INSTANT_PLAY_KEY || (process.env.JWT_SECRET ? crypto.createHmac('sha256', process.env.JWT_SECRET).update(name).digest('hex') : ''), key = keyFor(box === 'instantplaytest_' ? 'fm-instant-play-test' : 'fm-instant-play');
   const vault = makeVault(key), Mixed = mongoose.Schema.Types.Mixed, opt = { versionKey: false, minimize: false };
   const mk = (name, shape, index = []) => { const s = new mongoose.Schema({ _id: String, ...shape }, { ...opt, collection: box + name.toLowerCase() }); index.forEach(i => s.index(i)); return mongoose.models['InstantPlay' + name] || mongoose.model('InstantPlay' + name, s); };
-  const Fight = mk('Fights', { src: String, sport: String, a: String, b: String, date: String, venue: String, rounds: Number, on: Boolean, status: String, ver: Boolean, sample: Boolean, video: String, vurl: String, regVurl: String, style: Number, image: String, regImage: String, broken: Boolean, feat: Boolean, women: Boolean, look: Mixed, moves: Mixed, ia: String, ib: String, enc: String, version: Number, regHash: String, regOk: Boolean, uses: { type: Number, default: 0 }, at: Number }, [{ sport: 1, status: 1 }]);
+  const Fight = mk('Fights', { src: String, sport: String, a: String, b: String, date: String, venue: String, rounds: Number, on: Boolean, status: String, ver: Boolean, sample: Boolean, video: String, vurl: String, style: Number, image: String, regImage: String, broken: Boolean, feat: Boolean, women: Boolean, look: Mixed, moves: Mixed, ia: String, ib: String, enc: String, version: Number, regHash: String, regOk: Boolean, uses: { type: Number, default: 0 }, at: Number }, [{ sport: 1, status: 1 }]);
   const Player = mk('Players', { who: String, held: { type: Mixed, default: {} }, topups: { type: Number, default: 0 } });
   const Challenge = mk('Challenges', { playerId: String, who: String, sport: String, rounds: Number, mode: String, posterId: String, status: String, seen: Boolean, repeat: Boolean, pct: Number, fee: Number, prize: Number, reward: Mixed, open: Boolean, code: String, sealed: String, fightId: String, fightVersion: Number, picks: Mixed, cur: Number, at: Number, day: String, lockedAt: Number, doneAt: Number, score: Number, target: Number, max: Number, sum: Mixed, win: Boolean, coins: Number, net: String }, [{ playerId: 1, at: -1 }, { status: 1, doneAt: -1 }]);
   const Config = mk('Config', { data: Mixed, order: Mixed, sponsors: Boolean });
@@ -48,7 +48,7 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
   const playable = f => { if ((f.src === 'registry' && f.regOk !== true) || f.status !== 'approved' || !f.on || f.video === 'unavailable' || !f.enc || !R.ROUNDS[f.sport]?.includes(f.rounds)) return null; let off; try { off = official(f); } catch (e) { return null; } return R.officialErrors(f.sport, off, f.rounds).length ? null : off; };
   const wrongRounds = (sport, n) => { if (!R.ROUNDS[sport].includes(n)) throw err(400, 'BAD_ROUNDS', `${R.SPORTS[sport].name} is played over ${R.isWr(sport) ? 'one match' : R.ROUNDS[sport].join(' or ') + ' rounds'}. This fight was scheduled for ${n}.`); };
   /* Registry pictures, kept from the last reading of the registry. */
-  let reg = { at: 0, busy: null, show: new Map() }; 
+  let reg = { at: 0, busy: null, show: new Map(), vids: new Map() }; 
   /* Card artwork: the owner's choice for a fight, or the best picture that passed its check. See artwork.js. */
   let art = { seen: new Map(), pick: new Map(), busy: null }; const artId = u => sha(u).slice(0, 24), shows = id => A.resolve(reg.show.get(id), art.pick.get(id) || 'auto', u => art.seen.get(artId(u)));
   const photos = id => { const { how, why, ...x } = shows(id); return x; };
@@ -99,27 +99,30 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
     for (const p of await from('posters').find().toArray()) await add(Poster, { ...p, body: Buffer.from(p.body.buffer || p.body) });
     for (const f of await from('fights').find().toArray()) try { await add(Fight, { ...f, enc: vault.lock('fight:' + f._id, old.open('fight:' + f._id, f.enc)), regHash: '', regOk: false, uses: 0, ...(startsOn(f._id) ? {} : { on: false }) }); } catch (e) { console.error('Instant Play could not carry a test fight over:', e.message); }
   }
+  const after = job => { try { globalThis[Symbol.for('@vercel/request-context')]?.get?.()?.waitUntil?.(job); } catch (e) { /* it carries on with the next request */ } };
   async function readRegistry() {
     await carryOver();
-    const rows = await registryRows(), show = new Map(), tally = { same: 0, fixed: [], shut: [] }, have = new Map((await Fight.find({ src: 'registry' }).lean()).map(f => [f._id, f])), fresh = [];
+    const rows = await registryRows(), show = new Map(), vids = new Map(rows.map(m => ['reg-' + String(m._id), playVideo(m)])), tally = { same: 0, fixed: [], shut: [] }, have = new Map((await Fight.find({ src: 'registry' }).lean()).map(f => [f._id, f])), fresh = [];
     for (const m of rows) {
       const id = 'reg-' + String(m._id), old = have.get(id), { d, x, good, hash, ok } = weigh(m); if (d) show.set(id, d); have.delete(id);
-      if (!old) { if (ok) try { await Fight.create({ _id: id, src: 'registry', ...x.f, on: startsOn(id), status: 'approved', ver: true, sample: false, video: 'simulation', image: '', enc: vault.lock('fight:' + id, x.off), version: 1, regHash: hash, regOk: true, regVurl: x.f.vurl, uses: 0, at: Date.now() }); fresh.push(`${x.f.a} vs ${x.f.b}`); } catch (e) { if (e.code !== 11000 && !/duplicate key/i.test(e.message)) throw e; } continue; }
+      if (!old) { if (ok) try { await Fight.create({ _id: id, src: 'registry', ...x.f, on: startsOn(id), status: 'approved', ver: true, sample: false, video: 'simulation', image: '', enc: vault.lock('fight:' + id, x.off), version: 1, regHash: hash, regOk: true, uses: 0, at: Date.now() }); fresh.push(`${x.f.a} vs ${x.f.b}`); } catch (e) { if (e.code !== 11000 && !/duplicate key/i.test(e.message)) throw e; } continue; }
       /* Every reading opens the copy itself and compares every score, so the registry is always the one record that counts. */
       const first = !old.regHash, changed = good && (copyPrint(old) !== hash || old.sport !== x.f.sport || old.rounds !== x.f.rounds), set = {};
       if (ok && changed) { Object.assign(set, { regHash: hash, enc: vault.lock('fight:' + id, x.off), sport: x.f.sport, rounds: x.f.rounds, version: (old.version || 1) + 1 }); tally.fixed.push(`${old.a} vs ${old.b}`); }
       else if (good && !changed && old.regHash !== hash) set.regHash = hash;
       const on = good && (ok || !changed); if (old.regOk !== on) set.regOk = on; if (first) { if (on && !changed) tally.same++; else if (!on) tally.shut.push(`${old.a} vs ${old.b}`); }
-      /* A new video link in the registry is used here too. A different link the owner typed in the game's back office stays until the registry link changes. */
-      if (x.f?.vurl && x.f.vurl !== old.regVurl) { set.regVurl = x.f.vurl; if (!old.vurl || old.regVurl !== undefined) set.vurl = x.f.vurl; }
+      /* The video always follows the registry: a link that was added, replaced, approved or removed there is used here. */
+      if (x.f && x.f.vurl !== (old.vurl || '')) set.vurl = x.f.vurl;
       if (Object.keys(set).length) await Fight.updateOne({ _id: id, version: old.version }, { $set: set });
     }
     if (rows.length) for (const f of have.values()) if (f.regOk !== false) { tally.shut.push(`${f.a} vs ${f.b}`); await Fight.updateOne({ _id: f._id }, { $set: { regOk: false } }); }
     if (fresh.length) note('owner', `${fresh.length} finished ${fresh.length === 1 ? 'fight' : 'fights'} joined from the registry: ${fresh.join(', ')}`, 'Registry'); if (tally.fixed.length) note('owner', `Scores updated to match the registry: ${tally.fixed.join(', ')}`, 'Registry');
     if (tally.same || tally.shut.length) note('owner', `Score check: ${tally.same} imported ${tally.same === 1 ? 'fight matches' : 'fights match'} the registry exactly, ${tally.fixed.length} corrected, ${tally.shut.length} taken out of play${tally.shut.length ? ': ' + tally.shut.join(', ') : ''}`, 'Registry');
-    await loadArt().catch(e => console.error('Instant Play artwork list:', e.message)); reg.show = show; reg.at = Date.now();
-    if (!art.busy) { art.busy = readyArt(show).catch(e => console.error('Instant Play artwork:', e.message)).finally(() => { art.busy = null; clear(); }); try { globalThis[Symbol.for('@vercel/request-context')]?.get?.()?.waitUntil?.(art.busy); } catch (e) { /* it carries on with the next request */ } }
+    await loadArt().catch(e => console.error('Instant Play artwork list:', e.message)); reg.show = show; reg.vids = vids; reg.at = Date.now();
+    if (live && videos) after(videos.auto(rows.filter(m => m.gameMode !== 'PRO_WRESTLING')));
+    if (!art.busy) { art.busy = readyArt(show).catch(e => console.error('Instant Play artwork:', e.message)).finally(() => { art.busy = null; clear(); }); after(art.busy); }
   }
+  videos?.onChange(() => { reg.at = 0; clear(); });
   const follow = () => Date.now() - reg.at < 60000 ? null : (reg.busy ||= readRegistry().catch(e => { console.error('Instant Play could not read the registry:', e.message); reg.at = Date.now() - 45000; }).finally(() => { reg.busy = null; }));
   /* Fights to show that cannot be played yet. No scores and no reason beyond the label. A fight the owner turned off in Instant Play is not shown. */
   const pair = f => [f.sport, ...[f.a, f.b].map(x => x.toLowerCase()).sort(), f.date].join('|');
@@ -145,7 +148,7 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
   function publicEntry(e) {
     const o = { id: e._id, posterId: e.posterId || null, sport: e.sport, rounds: e.rounds, mode: e.mode, pct: e.pct, fee: e.fee, prize: e.prize, reward: e.reward, repeat: !!e.repeat, open: !!e.open, code: e.code, at: e.at, picks: e.picks, cur: e.cur || 0, lockedAt: e.lockedAt || null, phase: e.status === 'card' ? 'card' : 'reveal', shown: 0, status: e.status };
     if (e.status === 'card' && e.open) o.target = secret(e).target;
-    if (e.status === 'done') { const s = secret(e); Object.assign(o, { fightId: s.fightId, max: s.max, target: s.target, salt: s.salt, x: s.x, score: e.score, sum: e.sum, win: e.win, coins: e.coins, doneAt: e.doneAt, proof: { off: s.off, a: s.f.a, b: s.f.b, date: s.f.date, venue: s.f.venue, max: s.max, ver: s.f.ver, src: s.f.src }, fight: s.f }); }
+    if (e.status === 'done') { const s = secret(e); Object.assign(o, { fightId: s.fightId, max: s.max, target: s.target, salt: s.salt, x: s.x, score: e.score, sum: e.sum, win: e.win, coins: e.coins, doneAt: e.doneAt, proof: { off: s.off, a: s.f.a, b: s.f.b, date: s.f.date, venue: s.f.venue, max: s.max, ver: s.f.ver, src: s.f.src }, /* the video as it is now, so a repaired link also works for a fight that was already played */ fight: reg.vids.has(s.fightId) ? { ...s.f, vurl: reg.vids.get(s.fightId) } : s.f }); }
     return o;
   }
   const mine = id => Challenge.find({ playerId: id }).sort({ at: -1 }).limit(400).lean();
@@ -318,7 +321,7 @@ module.exports = function mountInstantPlay({ app, mongoose, verifyToken, verifyA
     for (const k in text) if (k in p) { const v = cut(p[k], text[k]); if ((k === 'a' || k === 'b') && !v) throw err(400, 'BAD_FIGHT', 'Both fighters need a name.'); set[k] = v; }
     for (const k of ['on', 'feat', 'broken']) if (typeof p[k] === 'boolean') { set[k] = p[k]; if (k === 'on') said.push(p[k] ? 'turned on' : 'turned off'); }
     if ('style' in p) set.style = Math.abs(Number(p.style) | 0) % 24; if ('video' in p) set.video = p.video === 'unavailable' ? 'unavailable' : 'simulation';
-    if ('vurl' in p) { if (p.vurl && !/^https:\/\/[^\s"<>]{4,300}$/.test(p.vurl)) throw err(400, 'BAD_LINK', 'Video links must start with https://'); set.vurl = p.vurl || ''; }
+    if ('vurl' in p && f.src !== 'registry') { if (p.vurl && !/^https:\/\/[^\s"<>]{4,300}$/.test(p.vurl)) throw err(400, 'BAD_LINK', 'Video links must start with https://'); set.vurl = p.vurl || ''; }
     if ('image' in p) {
       if (!p.image) { set.image = ''; await Poster.deleteOne({ _id: f._id }); }
       else if (p.image === 'registry') { if (!f.regImage) throw err(400, 'BAD_IMG', 'The registry has no poster for this fight.'); set.image = f.regImage; }

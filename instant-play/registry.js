@@ -5,6 +5,7 @@
    - a gold-corner round win is read from either fighter's record, so it pays 100 + 25 like red
    - both 500 and 25 finish markers mean the same thing, and a correct finish always pays 500 */
 const { PTS, SPORTS, officialErrors } = require('./rules');
+const { play: playVideo } = require('./videos');
 const OWNER_FIX = {
   '671a8ad617ad6752ffd1c22f': { skip: 'Video game gameplay, not a real fight' },
   '66ee19d922a1cfee02c10738': { sport: 'boxing' },
@@ -62,7 +63,7 @@ function fromRegistry(m) {
   if (off.stats.flat(2).some(Number.isNaN)) return bad('Some round numbers are blank');
   const e = officialErrors(sport, off, rounds); if (e.length) return bad(e[0]);
   const regImage = [m.fightPosterImage, m.promotionBackground].map(txt).find(u => /^https:\/\//.test(u)) || '';
-  return { id, name, off, f: { sport, a, b, date, venue: venue || 'Venue not recorded', rounds, regImage, vurl: /^https:\/\//.test(m.matchVideoUrl || '') ? m.matchVideoUrl : '', style: styleOf(a, b) } };
+  return { id, name, off, f: { sport, a, b, date, venue: venue || 'Venue not recorded', rounds, regImage, vurl: playVideo(m), style: styleOf(a, b) } };
 }
 
 /* The registry's own final step: only an administrator can mark a fight Finished, or a wrestling match FINALIZED. */

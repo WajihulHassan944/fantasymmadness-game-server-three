@@ -2009,6 +2009,7 @@ const shadowSchema = new mongoose.Schema({
   fightPosterMobileImage: String,
   matchDescription: String,
   matchVideoUrl: String,
+  fightVideo: mongoose.Schema.Types.Mixed, // what was found when matchVideoUrl was last checked. See fight-videos.js
   matchDate: Date,
   lockAt: Date,
   entryClosedAt: Date,
@@ -27434,10 +27435,13 @@ app.use((req, _res, next) => {
 });
 
 
+// Fight Video Management: administrators check and save the video link of a registry fight.
+const fightVideos = require('./fight-videos')({ app, mongoose, verifyAdminToken, Shadow });
+
 // FM INSTANT PLAY. Off unless INSTANT_PLAY_ENV=on. Additive: its own collections, no payment code, no changes to existing routes.
 require('./instant-play')({
   app, mongoose, verifyToken, verifyAdminToken, requirePlayer: requireScope(TOKEN_SCOPES.PLAYER),
-  checkPlayEligibility, rateLimit, User, Shadow, ProWrestlingMatch, cloudinary,
+  checkPlayEligibility, rateLimit, User, Shadow, ProWrestlingMatch, cloudinary, videos: fightVideos,
   testers: [OWNER_EMAIL, OWNER_NOTIFICATION_EMAIL, '670d20640321894aa12fcc8c'], // the last one is the owner's player account
 });
 
