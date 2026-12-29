@@ -5887,33 +5887,7 @@ const notification = new Notification({
       await transporter.sendMail({
         from: FMM_MAIL_FROM,
         to: email,
-        subject: 'Welcome to Fantasy Madness!',
-        html: `
-        <table width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%; max-width:600px; margin:auto;">
-          <tr>
-            <td align="center" style="padding: 15px 0;">
-              <img src="https://res.cloudinary.com/daflot6fo/image/upload/v1736068036/bywcrrcqmcyczdyhjmdv.png" alt="Fantasy Madness Logo" style="width:100px;" />
-              <h2 style="margin: 0; color: #191164; font-family: 'New York', Charter, Georgia, serif;">Fantasy Madness</h2>
-            </td>
-          </tr>
-          
-          <tr>
-            <td style="padding: 10px 0;">
-              <p style="font-size: 16px; font-family: Arial, sans-serif; color: #333;">Dear ${user.firstName},</p>
-              <p style="font-size: 16px; font-family: Arial, sans-serif; color: #333;">
-                Welcome to Fantasy Madness! We're thrilled to have you on board. Dive into the excitement and start your journey today!
-              </p>
-            </td>
-          </tr>
-
-          <tr>
-            <td align="center" style="padding: 15px 0;">
-              <img src="https://res.cloudinary.com/daflot6fo/image/upload/v1736068036/bywcrrcqmcyczdyhjmdv.png" alt="Fantasy Madness Logo" style="width:70px;" />
-              <p><a href="https://fantasymmadness.com" style="font-family: Arial, sans-serif; color: #191164; text-decoration: none;">https://fantasymmadness.com</a></p>
-            </td>
-          </tr>
-        </table>
-      `,
+        ...require('./player-onboarding-email').welcomeEmail(user.firstName),
       });
 
       // Notify admins about the new signup
@@ -7456,9 +7430,7 @@ app.post('/register', submitLimiter, async (req, res) => {
     try {
       await sendTransactionalMail({
         to: email,
-        subject: 'Verify your FANTASY MMADNESS account',
-        text: `Verify your FANTASY MMADNESS account: ${verificationLink}`,
-        html: `<p>Click below to verify your FANTASY MMADNESS account:</p><a href="${verificationLink}">Verify Email</a>`,
+        ...require('./player-onboarding-email').verificationEmail(firstName, verificationLink),
         ...(transactionalMailProvider() === 'resend'
           ? { fromOverride: 'FANTASY MMADNESS <updates@fantasymmadness.com>' }
           : {}),
@@ -7503,9 +7475,7 @@ app.post('/resend-verification', submitLimiter, async (req, res) => {
     try {
       await sendTransactionalMail({
         to: email,
-        subject: 'Verify your FANTASY MMADNESS account',
-        text: `Verify your FANTASY MMADNESS account: ${verificationLink}`,
-        html: `<p>Click below to verify your FANTASY MMADNESS account:</p><a href="${verificationLink}">Verify Email</a>`,
+        ...require('./player-onboarding-email').verificationEmail(user.firstName, verificationLink),
         ...(transactionalMailProvider() === 'resend'
           ? { fromOverride: 'FANTASY MMADNESS <updates@fantasymmadness.com>' }
           : {}),
