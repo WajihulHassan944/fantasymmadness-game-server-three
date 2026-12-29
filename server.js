@@ -8582,6 +8582,19 @@ async function settlePaidCoinOrder(orderNumber, providerEventId = '') {
       ].filter(Boolean),
     });
   }
+  // Owner notifications are scheduled only after a new coin credit commits.
+  // No alert failure can change the charge, credit, or checkout response.
+  await require('./coin-purchase-owner-alert').scheduleCoinPurchaseAlert(settled, {
+    ownerEmail: OWNER_NOTIFICATION_EMAIL,
+    saveNotification: (notification) => Notification.create(notification),
+    sendEmail: async (message) => {
+      const delivery = await transporter.sendMail({ from: FMM_MAIL_FROM, ...message });
+      if (!Array.isArray(delivery?.accepted) || !delivery.accepted.length) throw new Error('Owner email was not accepted');
+    },
+    sendPush: sendAdminPush,
+    warn: (message) => console.warn(message),
+    waitUntil,
+  });
   return settled;
 }
 
