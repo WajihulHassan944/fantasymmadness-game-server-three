@@ -94,3 +94,12 @@ for (const route of [
 }
 
 console.log('Fight data-quality backend tests passed.');
+
+{
+  const custom = { _id: 'fight', fighterAId: 'fighter', matchFighterA: 'Example Fighter', fighterAImage: 'fight-specific', fighterAImageOverride: true, fighterAImageDeleteUrl: 'fight-asset' };
+  const plan = _private.buildFightFighterCleanupPlan(custom, new Map(), { removeLegacyImages: true, removeLegacyDeleteUrls: true });
+  assert.ok(!Object.hasOwn(plan.update.$unset || {}, 'fighterAImage'), 'Cleanup must preserve custom fight images');
+  assert.ok(!Object.hasOwn(plan.update.$unset || {}, 'fighterAImageDeleteUrl'), 'Cleanup must preserve the custom asset ID');
+  const groups = _private.collectFighterImportGroups([{ ...custom, matchCategory: 'boxing' }]);
+  assert.equal(groups.get('boxing:example fighter').links[0].photoOverride, true);
+}

@@ -806,14 +806,14 @@ function clearLegacyFighterFieldsForLibraryRefs(record, options = {}) {
 
   if (record.fighterAId) {
     if (removeNames) clearField('matchFighterA');
-    if (removeImages) clearField('fighterAImage');
-    if (removeDeleteUrls) clearField('fighterAImageDeleteUrl');
+    if (removeImages && !record.fighterAImageOverride) clearField('fighterAImage');
+    if (removeDeleteUrls && !record.fighterAImageOverride) clearField('fighterAImageDeleteUrl');
   }
 
   if (record.fighterBId) {
     if (removeNames) clearField('matchFighterB');
-    if (removeImages) clearField('fighterBImage');
-    if (removeDeleteUrls) clearField('fighterBImageDeleteUrl');
+    if (removeImages && !record.fighterBImageOverride) clearField('fighterBImage');
+    if (removeDeleteUrls && !record.fighterBImageOverride) clearField('fighterBImageDeleteUrl');
   }
 
   return record;
@@ -1692,6 +1692,8 @@ function pickPublicFightFields(fight = {}, sourceType = 'match') {
     fighterB: identityHidden ? null : item.fighterB,
     fighterAImage: identityHidden ? '' : item.fighterAImage,
     fighterBImage: identityHidden ? '' : item.fighterBImage,
+    fighterAImageOverride: !identityHidden && Boolean(item.fighterAImageOverride),
+    fighterBImageOverride: !identityHidden && Boolean(item.fighterBImageOverride),
     promotionBackground: identityHidden ? '' : item.promotionBackground,
     fightPosterImage: identityHidden ? '' : (item.fightPosterImage || item.promotionBackground || ''),
     fightPosterMobileImage: identityHidden ? '' : (item.fightPosterMobileImage || item.fightPosterImage || item.promotionBackground || ''),
@@ -2243,6 +2245,8 @@ app.post(
         matchFighterA,
         matchFighterB,
         matchDescription,
+        fighterAId,
+        fighterBId,
         fighterAImageUrl,
         fighterBImageUrl,
         promotionBackgroundUrl,
@@ -2335,6 +2339,26 @@ app.post(
         }
       }
 
+      const fighterSelection = await resolveCombatFighterSelectionForMatchInput({
+        fighterAId, fighterBId, matchFighterA, matchFighterB, fighterAImage, fighterBImage,
+        fighterAImagePublicId: fighterAImageDeleteUrl, fighterBImagePublicId: fighterBImageDeleteUrl, matchCategory: matchCategoryTwo || matchCategory,
+      });
+      const selectedFighterPatch = applyCombatFighterSelectionToMatchPayload({}, fighterSelection);
+      // Changing identity resets that corner only. Re-saving the same fighter must
+      // not replace its fight-specific portrait with the library default.
+      for (const side of ['A', 'B']) {
+        const idField = `fighter${side}Id`;
+        if (selectedFighterPatch[idField] && String(selectedFighterPatch[idField]) !== String(existingMatch[idField] || '')) {
+          existingMatch[`fighter${side}ImageOverride`] = false;
+          existingMatch[`fighter${side}Image`] = undefined;
+          existingMatch[`fighter${side}ImageDeleteUrl`] = undefined;
+        }
+      }
+      assignIfProvided(existingMatch, 'fighterAId', selectedFighterPatch.fighterAId);
+      assignIfProvided(existingMatch, 'fighterBId', selectedFighterPatch.fighterBId);
+      if (!fighterAImage && !existingMatch.fighterAImageOverride && selectedFighterPatch.fighterAImage) fighterAImage = selectedFighterPatch.fighterAImage;
+      if (!fighterBImage && !existingMatch.fighterBImageOverride && selectedFighterPatch.fighterBImage) fighterBImage = selectedFighterPatch.fighterBImage;
+
       // Update the match object
       existingMatch.matchCategory = matchCategory || existingMatch.matchCategory;
       existingMatch.matchName = matchName || existingMatch.matchName;
@@ -2367,8 +2391,8 @@ app.post(
       if (parsedShadowBoxingMatch) existingMatch.BoxingMatch = parsedShadowBoxingMatch;
       if (parsedShadowMMAMatch) existingMatch.MMAMatch = parsedShadowMMAMatch;
 
-      if (req.files?.fighterAImage?.length) existingMatch.fighterAImageOverride = true;
-      if (req.files?.fighterBImage?.length) existingMatch.fighterBImageOverride = true;
+      if (req.files?.fighterAImage?.length || fighterAImageUrl) existingMatch.fighterAImageOverride = true;
+      if (req.files?.fighterBImage?.length || fighterBImageUrl) existingMatch.fighterBImageOverride = true;
       if (fighterAImage) existingMatch.fighterAImage = fighterAImage;
       if (fighterBImage) existingMatch.fighterBImage = fighterBImage;
       if (fighterAImageDeleteUrl) existingMatch.fighterAImageDeleteUrl = fighterAImageDeleteUrl;
@@ -2519,7 +2543,7 @@ app.get('/shadow', async (req, res) => {
     if (compact === 'promotion' || compact === 'card' || compact === 'true') {
       shadowQuery = shadowQuery.select([
         'matchCategory', 'matchCategoryTwo', 'matchName', 'matchFighterA', 'matchFighterB',
-        'fighterAId', 'fighterBId', 'fighterAImage', 'fighterBImage',
+        'fighterAId', 'fighterBId', 'fighterAImage', 'fighterBImage', 'fighterAImageOverride', 'fighterBImageOverride',
         'fighterAImageDeleteUrl', 'fighterBImageDeleteUrl', 'promotionBackground',
         'promotionBackgroundDeleteUrl', 'matchDescription', 'matchVideoUrl', 'matchDate',
         'matchTime', 'matchTokens', 'matchStatus', 'matchShadowStatus', 'matchShadowOpenStatus',
@@ -3677,6 +3701,8 @@ app.post(
         matchCategoryTwo,
         fighterAImage,
         fighterBImage,
+        fighterAImageOverride: Boolean(fighterAImage),
+        fighterBImageOverride: Boolean(fighterBImage),
         fighterAImageDeleteUrl,
         fighterBImageDeleteUrl,
         promotionBackground,
@@ -4118,9 +4144,16 @@ app.post(
       });
       const selectedFighterPatch = applyCombatFighterSelectionToMatchPayload({}, fighterSelection);
 
-      // A different library fighter uses its own photo unless a replacement is uploaded.
-      if (selectedFighterPatch.fighterAId && String(selectedFighterPatch.fighterAId) !== String(existingMatch.fighterAId || '')) existingMatch.fighterAImageOverride = false;
-      if (selectedFighterPatch.fighterBId && String(selectedFighterPatch.fighterBId) !== String(existingMatch.fighterBId || '')) existingMatch.fighterBImageOverride = false;
+      // Changing identity resets that corner only. Re-saving the same fighter must
+      // not replace its fight-specific portrait with the library default.
+      for (const side of ['A', 'B']) {
+        const idField = `fighter${side}Id`;
+        if (selectedFighterPatch[idField] && String(selectedFighterPatch[idField]) !== String(existingMatch[idField] || '')) {
+          existingMatch[`fighter${side}ImageOverride`] = false;
+          existingMatch[`fighter${side}Image`] = undefined;
+          existingMatch[`fighter${side}ImageDeleteUrl`] = undefined;
+        }
+      }
 
       // Update the match object. Use explicit provided-value checks so 0 remains valid.
       assignIfProvided(existingMatch, 'fighterAId', selectedFighterPatch.fighterAId);
@@ -4165,13 +4198,13 @@ app.post(
       if (parsedBoxingMatch) existingMatch.BoxingMatch = parsedBoxingMatch;
       if (parsedMMAMatch) existingMatch.MMAMatch = parsedMMAMatch;
 
-      if (!fighterAImage && selectedFighterPatch.fighterAImage) fighterAImage = selectedFighterPatch.fighterAImage;
-      if (!fighterBImage && selectedFighterPatch.fighterBImage) fighterBImage = selectedFighterPatch.fighterBImage;
+      if (!fighterAImage && !existingMatch.fighterAImageOverride && selectedFighterPatch.fighterAImage) fighterAImage = selectedFighterPatch.fighterAImage;
+      if (!fighterBImage && !existingMatch.fighterBImageOverride && selectedFighterPatch.fighterBImage) fighterBImage = selectedFighterPatch.fighterBImage;
       if (!fighterAImageDeleteUrl && selectedFighterPatch.fighterAImageDeleteUrl) fighterAImageDeleteUrl = selectedFighterPatch.fighterAImageDeleteUrl;
       if (!fighterBImageDeleteUrl && selectedFighterPatch.fighterBImageDeleteUrl) fighterBImageDeleteUrl = selectedFighterPatch.fighterBImageDeleteUrl;
 
-      if (req.files?.fighterAImage?.length) existingMatch.fighterAImageOverride = true;
-      if (req.files?.fighterBImage?.length) existingMatch.fighterBImageOverride = true;
+      if (req.files?.fighterAImage?.length || fighterAImageUrl) existingMatch.fighterAImageOverride = true;
+      if (req.files?.fighterBImage?.length || fighterBImageUrl) existingMatch.fighterBImageOverride = true;
       if (fighterAImage) existingMatch.fighterAImage = fighterAImage;
       if (fighterBImage) existingMatch.fighterBImage = fighterBImage;
       if (fighterAImageDeleteUrl)
@@ -7767,6 +7800,8 @@ function buildShadowTemplatePayloadFromLiveMatch(match = {}) {
     venue: match.venue,
     fighterAImage: match.fighterAImage,
     fighterBImage: match.fighterBImage,
+    fighterAImageOverride: Boolean(match.fighterAImageOverride),
+    fighterBImageOverride: Boolean(match.fighterBImageOverride),
     matchType: 'SHADOW',
     matchTokens: Number.isFinite(Number(match.matchTokens)) ? Math.max(0, Number(match.matchTokens)) : 0,
     pot: Number.isFinite(Number(match.pot)) ? Math.max(0, Number(match.pot)) : 0,
@@ -12451,7 +12486,11 @@ app.post('/addShadow', verifyAdminToken, upload.fields([
       return res.status(400).json({ message: 'A valid match date is required.' });
     }
 
-    const newMatch = new Shadow({
+    const fighterSelection = await resolveCombatFighterSelectionForMatchInput({
+      fighterAId: req.body.fighterAId, fighterBId: req.body.fighterBId, matchFighterA, matchFighterB, fighterAImage, fighterBImage,
+      fighterAImagePublicId: fighterAImageDeleteUrl, fighterBImagePublicId: fighterBImageDeleteUrl, matchCategory: matchCategoryTwo || matchCategory,
+    });
+    const newMatch = new Shadow(applyCombatFighterSelectionToMatchPayload({
       matchCategory,
       matchCategoryTwo,
       matchName,
@@ -12466,6 +12505,8 @@ app.post('/addShadow', verifyAdminToken, upload.fields([
       venue,
       fighterAImage,
       fighterBImage,
+      fighterAImageOverride: Boolean(fighterAImage),
+      fighterBImageOverride: Boolean(fighterBImage),
       fighterAImageDeleteUrl,
       fighterBImageDeleteUrl,
       promotionBackground,
@@ -12475,7 +12516,7 @@ app.post('/addShadow', verifyAdminToken, upload.fields([
       ...(parseHomepagePromotionBoolean(req.body?.homepagePromoted ?? req.body?.promoted, false)
         ? buildAutoHomepagePromotionFields({ body: req.body, admin: req.admin, actor: 'addShadow' })
         : {}),
-    });
+    }, fighterSelection));
 
     await newMatch.save();
     clearPublicResponseCache();

@@ -436,7 +436,11 @@ function registerFightDataQualityRoutes(options) {
       unresolvedSideCount += plan.unresolvedSides.length;
 
       if (!plan.hasUpdate) continue;
-      const op = { updateOne: { filter: { _id: record._id }, update: plan.update } };
+      const filter = { _id: record._id };
+      for (const side of ['A', 'B']) {
+        if (plan.update.$unset?.[`fighter${side}Image`] !== undefined || plan.update.$unset?.[`fighter${side}ImageDeleteUrl`] !== undefined) filter[`fighter${side}ImageOverride`] = { $ne: true };
+      }
+      const op = { updateOne: { filter, update: plan.update } };
       if (record.__collection === 'shadow') shadowOps.push(op);
       else matchOps.push(op);
     }
@@ -569,17 +573,27 @@ function registerFightDataQualityRoutes(options) {
     if (fighterAId) {
       const fighter = byId.get(fighterAId);
       if (!fighter) return res.status(404).json({ ok: false, code: 'FIGHTER_A_NOT_FOUND', message: 'fighterAId was not found.' });
+      if (match.fighterAId && String(match.fighterAId) !== fighterAId) {
+        match.fighterAImageOverride = false;
+        match.fighterAImage = fighter.primaryImage || undefined;
+        match.fighterAImageDeleteUrl = undefined;
+      }
       match.fighterAId = fighterAId;
       if (syncNames) match.matchFighterA = fighter.displayName || match.matchFighterA;
-      if (syncImages && fighter.primaryImage) match.fighterAImage = fighter.primaryImage;
+      if (syncImages && fighter.primaryImage && !match.fighterAImageOverride) match.fighterAImage = fighter.primaryImage;
     }
 
     if (fighterBId) {
       const fighter = byId.get(fighterBId);
       if (!fighter) return res.status(404).json({ ok: false, code: 'FIGHTER_B_NOT_FOUND', message: 'fighterBId was not found.' });
+      if (match.fighterBId && String(match.fighterBId) !== fighterBId) {
+        match.fighterBImageOverride = false;
+        match.fighterBImage = fighter.primaryImage || undefined;
+        match.fighterBImageDeleteUrl = undefined;
+      }
       match.fighterBId = fighterBId;
       if (syncNames) match.matchFighterB = fighter.displayName || match.matchFighterB;
-      if (syncImages && fighter.primaryImage) match.fighterBImage = fighter.primaryImage;
+      if (syncImages && fighter.primaryImage && !match.fighterBImageOverride) match.fighterBImage = fighter.primaryImage;
     }
 
     await match.save();
@@ -936,10 +950,12 @@ async function executeCombatFighterImportPlan({ plan, CombatFighter, Match, Shad
       if (!fighter) continue;
       for (const link of row.links) {
         const update = { $set: { [link.side === 'A' ? 'fighterAId' : 'fighterBId']: fighter._id } };
-        if (syncMatchImages && fighter.primaryImage) {
+        const filter = { _id: link.matchId };
+        if (syncMatchImages && fighter.primaryImage && !link.photoOverride) {
           update.$set[link.side === 'A' ? 'fighterAImage' : 'fighterBImage'] = fighter.primaryImage;
+          filter[`fighter${link.side}ImageOverride`] = { $ne: true };
         }
-        const op = { updateOne: { filter: { _id: link.matchId }, update } };
+        const op = { updateOne: { filter, update } };
         if (link.collection === 'shadow') shadowOps.push(op);
         else matchOps.push(op);
       }
@@ -972,10 +988,10 @@ function buildFightFighterCleanupFilter() {
     $or: [
       valueExists('matchFighterA'),
       valueExists('matchFighterB'),
-      valueExists('fighterAImage'),
-      valueExists('fighterBImage'),
-      valueExists('fighterAImageDeleteUrl'),
-      valueExists('fighterBImageDeleteUrl'),
+      { $and: [valueExists('fighterAImage'), { fighterAImageOverride: { $ne: true } }] },
+      { $and: [valueExists('fighterBImage'), { fighterBImageOverride: { $ne: true } }] },
+      { $and: [valueExists('fighterAImageDeleteUrl'), { fighterAImageOverride: { $ne: true } }] },
+      { $and: [valueExists('fighterBImageDeleteUrl'), { fighterBImageOverride: { $ne: true } }] },
       { $and: [missingRef('fighterAId'), valueExists('matchFighterA')] },
       { $and: [missingRef('fighterBId'), valueExists('matchFighterB')] },
     ],
@@ -1037,8 +1053,10 @@ function buildFightFighterCleanupPlan(record, fighterByKeyMap, options = {}) {
 
     const legacyFields = [];
     if (options.removeLegacyNames !== false && cleanString(record[nameField])) legacyFields.push(nameField);
-    if (options.removeLegacyImages !== false && cleanString(record[imageField])) legacyFields.push(imageField);
-    if (options.removeLegacyDeleteUrls !== false && cleanString(record[deleteUrlField])) legacyFields.push(deleteUrlField);
+    if (!record[`${imageField}Override`]) {
+      if (options.removeLegacyImages !== false && cleanString(record[imageField])) legacyFields.push(imageField);
+      if (options.removeLegacyDeleteUrls !== false && cleanString(record[deleteUrlField])) legacyFields.push(deleteUrlField);
+    }
 
     if (fighterId) {
       for (const field of legacyFields) {
@@ -1122,7 +1140,7 @@ function collectFighterImportGroups(records) {
       const item = map.get(key);
       item.aliases.add(name);
       item.matchIds.add(String(record._id));
-      item.links.push({ collection: record.__collection || 'match', matchId: String(record._id), side });
+      item.links.push({ collection: record.__collection || 'match', matchId: String(record._id), side, photoOverride: Boolean(record[`fighter${side}ImageOverride`]) });
 
       const image = cleanString(side === 'A' ? record.fighterAImage : record.fighterBImage);
       const publicId = cleanString(side === 'A' ? record.fighterAImageDeleteUrl : record.fighterBImageDeleteUrl);
@@ -1313,10 +1331,10 @@ function serializeAdminFight(item, sourceType) {
     fighterB,
     matchFighterA: fighterA?.displayName || item.matchFighterA || '',
     matchFighterB: fighterB?.displayName || item.matchFighterB || '',
-    fighterAImage: fighterA?.primaryImage || item.fighterAImage || '',
-    fighterBImage: fighterB?.primaryImage || item.fighterBImage || '',
-    fighterAImageResolved: fighterA?.primaryImage || item.fighterAImage || null,
-    fighterBImageResolved: fighterB?.primaryImage || item.fighterBImage || null,
+    fighterAImage: (item.fighterAImageOverride && item.fighterAImage) || fighterA?.primaryImage || item.fighterAImage || '',
+    fighterBImage: (item.fighterBImageOverride && item.fighterBImage) || fighterB?.primaryImage || item.fighterBImage || '',
+    fighterAImageResolved: (item.fighterAImageOverride && item.fighterAImage) || fighterA?.primaryImage || item.fighterAImage || null,
+    fighterBImageResolved: (item.fighterBImageOverride && item.fighterBImage) || fighterB?.primaryImage || item.fighterBImage || null,
   };
 }
 
@@ -1411,7 +1429,7 @@ function serializeCombatFighter(fighter) {
 }
 
 function selectFieldsForFighterImport() {
-  return '_id matchName matchCategory matchCategoryTwo matchFighterA matchFighterB fighterAImage fighterBImage fighterAImageDeleteUrl fighterBImageDeleteUrl updatedAt createdAt matchType matchStatus fighterAId fighterBId';
+  return '_id matchName matchCategory matchCategoryTwo matchFighterA matchFighterB fighterAImage fighterBImage fighterAImageOverride fighterBImageOverride fighterAImageDeleteUrl fighterBImageDeleteUrl updatedAt createdAt matchType matchStatus fighterAId fighterBId';
 }
 
 function tagRecords(records, collection) {
@@ -1527,6 +1545,7 @@ module.exports = {
     buildFighterSuggestions,
     buildCombatFighterImportPlan,
     collectFighterImportGroups,
+    buildFightFighterCleanupPlan,
     normalizeName,
   },
 };

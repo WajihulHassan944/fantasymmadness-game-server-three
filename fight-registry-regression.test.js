@@ -61,7 +61,7 @@ test('Uploaded photos survive a populated fighter-library read independently', (
   assert.equal(read({ fighterBImageOverride: true }).fighterBImage, 'replacement-b');
   assert.equal(read({ fighterAImageOverride: true, fighterAImage: '' }).fighterAImage, 'library-a');
   // Exercise both real upload/save blocks, then reopen the saved record.
-  const marker = '      if (req.files?.fighterAImage?.length)';
+  const marker = '      if (req.files?.fighterAImage?.length || fighterAImageUrl)';
   let offset = source.indexOf(marker);
   let saveBlocks = 0;
   while (offset >= 0) {
@@ -70,7 +70,7 @@ test('Uploaded photos survive a populated fighter-library read independently', (
     const saved = { ...fight };
     vm.runInNewContext(source.slice(offset, end), {
       req: { files: { fighterAImage: [{}] } }, existingMatch: saved,
-      fighterAImage: 'new-upload', fighterBImage: undefined,
+      fighterAImage: 'new-upload', fighterBImage: undefined, fighterAImageUrl: undefined, fighterBImageUrl: undefined,
     });
     const reopened = context.attachCombatFighterReadFallbacks(saved);
     assert.equal(reopened.fighterAImage, 'new-upload');
@@ -98,4 +98,41 @@ test('TIME TBA wins over supplied creation times and can be switched back during
   assert.equal(fight.matchTime, '21:30');
   edit({}, undefined);
   assert.equal(fight.matchTime, '21:30');
+});
+
+test('A custom photo stays with its fight when the same fighter is used in another bout or a date is edited', () => {
+  const context = {
+    toPlainObject: v => v, normalizeCombatFighterReadRef: v => v, normalizeCombatFighterReadId: v => v?._id || v,
+    getEffectiveFightCategory: () => 'boxing', getEffectiveFightCategorySlug: () => 'boxing',
+    extractCalendarDateKey: () => '', isFightOpenForEntry: () => true, hasSecondaryFightCategory: () => false,
+  };
+  vm.createContext(context);
+  vm.runInContext(section('function attachCombatFighterReadFallbacks(', '\nfunction pickPublicFightFields'), context);
+  const sharedFighter = { _id: 'a', primaryImage: 'library-default' };
+  const first = { fighterAId: sharedFighter, fighterAImage: 'first-portrait', fighterAImageOverride: true };
+  const second = { fighterAId: sharedFighter, fighterAImage: 'second-portrait', fighterAImageOverride: true };
+  const fallback = section('      if (!fighterAImage && !existingMatch.fighterAImageOverride', '\n      if (!fighterBImageDeleteUrl');
+  // Run the two exact fallback statements (no unrelated image-delete variables).
+  const fallbackStatements = fallback.split('\n').slice(0, 2).join('\n');
+  const save = section('      if (req.files?.fighterAImage?.length || fighterAImageUrl)', '      if (fighterAImageDeleteUrl)');
+  const simulate = (existingMatch, upload) => {
+    const input = {
+      existingMatch, req: { files: upload ? { fighterAImage: [{}] } : {} },
+      fighterAImage: upload, fighterBImage: undefined, fighterAImageUrl: undefined, fighterBImageUrl: undefined,
+      selectedFighterPatch: { fighterAImage: sharedFighter.primaryImage },
+    };
+    vm.runInNewContext(fallbackStatements + '\n' + save, input);
+    return context.attachCombatFighterReadFallbacks(existingMatch).fighterAImage;
+  };
+  assert.equal(simulate(first, 'new-first-portrait'), 'new-first-portrait');
+  assert.equal(simulate(first, undefined), 'new-first-portrait');
+  assert.equal(simulate(second, undefined), 'second-portrait');
+  assert.equal(sharedFighter.primaryImage, 'library-default');
+  assert.equal(context.attachCombatFighterReadFallbacks({ fighterAId: sharedFighter }).fighterAImage, 'library-default');
+});
+test('New live and shadow fight uploads mark explicit images as fight-specific, and rollover carries flags', () => {
+  assert.equal((source.match(/fighterAImageOverride: Boolean\(fighterAImage\)/g) || []).length, 2);
+  assert.equal((source.match(/fighterBImageOverride: Boolean\(fighterBImage\)/g) || []).length, 2);
+  assert.match(source, /fighterAImageOverride: Boolean\(match.fighterAImageOverride\)/);
+  assert.match(source, /fighterBImageOverride: Boolean\(match.fighterBImageOverride\)/);
 });
